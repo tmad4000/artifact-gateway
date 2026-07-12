@@ -1,9 +1,9 @@
 import fs from "node:fs";
 import path from "node:path";
-import { addReviewItem, config, markReviewItemReviewed, registerArtifact, registry, reviewQueue } from "./server.js";
+import { addReviewItem, config, createPublicShare, deletePublicShare, disablePublicShare, markReviewItemReviewed, publicShares, registerArtifact, registry, reviewQueue } from "./server.js";
 
 const [cmd, subcmd, ...rest] = process.argv.slice(2);
-const args = cmd === "review" ? rest : [subcmd, ...rest].filter(Boolean);
+const args = ["review", "share"].includes(cmd) ? rest : [subcmd, ...rest].filter(Boolean);
 
 function opt(name) {
   const i = args.indexOf(`--${name}`);
@@ -70,6 +70,10 @@ Usage:
   npm run gateway -- init --root ~/llmwiki --label "LLM Wiki" [--id llmwiki]
   npm run gateway -- register <path> --title "Title" [--tags a,b] [--source-task id]
   npm run gateway -- list
+  npm run gateway -- share create --root llmwiki --path relative/file.md [--title "Title"] [--expires 2026-08-01]
+  npm run gateway -- share list
+  npm run gateway -- share disable <token>
+  npm run gateway -- share delete <token>
   npm run gateway -- review add --title "Read this" --url https://... --source-app omnara --chat-id ...
   npm run gateway -- review list
   npm run gateway -- review done <id>`);
@@ -82,6 +86,24 @@ try {
     initConfig();
   } else if (cmd === "list") {
     console.log(JSON.stringify(registry(), null, 2));
+  } else if (cmd === "share" && subcmd === "list") {
+    console.log(JSON.stringify(publicShares(), null, 2));
+  } else if (cmd === "share" && subcmd === "create") {
+    console.log(JSON.stringify(createPublicShare({
+      root: opt("root"),
+      path: opt("path"),
+      title: opt("title"),
+      expires: opt("expires"),
+      note: opt("note")
+    }), null, 2));
+  } else if (cmd === "share" && subcmd === "disable") {
+    const token = args[0];
+    if (!token) usage(1);
+    console.log(JSON.stringify(disablePublicShare(token), null, 2));
+  } else if (cmd === "share" && subcmd === "delete") {
+    const token = args[0];
+    if (!token) usage(1);
+    console.log(JSON.stringify(deletePublicShare(token), null, 2));
   } else if (cmd === "review" && subcmd === "list") {
     console.log(JSON.stringify(reviewQueue(), null, 2));
   } else if (cmd === "review" && subcmd === "add") {

@@ -25,7 +25,7 @@ tailscale serve --bg --https=9476 http://127.0.0.1:9476
 ## Boundaries
 
 - Keep this project standalone and local-only unless explicitly asked to publish it.
-- Do not mutate browsed roots. The server should only write `.gateway/artifacts.json`.
+- Do not mutate browsed roots. The server should only write `.gateway/*.json` registry files.
 - All filesystem reads must pass through allowlisted root resolution.
 - HTML previews must stay isolated/sandboxed.
 - This is not Wikihub, OpenMarkdownReader, or live Session Bridge. Future links to those systems should be integration points, not hidden coupling.
