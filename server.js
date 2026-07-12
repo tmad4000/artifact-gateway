@@ -3,6 +3,7 @@ import http from "node:http";
 import path from "node:path";
 import { execFile } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import MarkdownIt from "markdown-it";
 
 const ROOT = process.cwd();
 const CONFIG_PATH = path.join(ROOT, "gateway.config.json");
@@ -13,6 +14,17 @@ const PUBLIC_DIR = path.join(ROOT, "public");
 function esc(s) {
   return String(s).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&#39;");
 }
+
+const md = new MarkdownIt({
+  html: false,
+  linkify: true,
+  breaks: false,
+  highlight(src, lang) {
+    const language = String(lang || "").trim();
+    const className = language ? ` class="language-${esc(language)}"` : "";
+    return `<pre><code${className}>${esc(src)}</code></pre>`;
+  }
+});
 
 export function loadConfig() {
   const config = JSON.parse(fs.readFileSync(CONFIG_PATH, "utf8"));
@@ -111,14 +123,7 @@ function fileUrl(prefix, rootId, rel = "") {
 }
 
 function markdown(src) {
-  return esc(src).split(/\r?\n/).map((line) => {
-    if (/^###\s+/.test(line)) return `<h3>${line.replace(/^###\s+/, "")}</h3>`;
-    if (/^##\s+/.test(line)) return `<h2>${line.replace(/^##\s+/, "")}</h2>`;
-    if (/^#\s+/.test(line)) return `<h1>${line.replace(/^#\s+/, "")}</h1>`;
-    if (/^[-*]\s+/.test(line)) return `<p>• ${line.replace(/^[-*]\s+/, "")}</p>`;
-    if (!line.trim()) return "";
-    return `<p>${line.replace(/`([^`]+)`/g, "<code>$1</code>")}</p>`;
-  }).join("\n");
+  return md.render(src);
 }
 
 function readPreview(file) {

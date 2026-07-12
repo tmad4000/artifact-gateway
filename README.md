@@ -1,6 +1,6 @@
 # Artifact Gateway
 
-Private-first local web gateway for browsing and rendering allowlisted personal artifacts without mounting a filesystem on another device. Node core modules only.
+Private-first local web gateway for browsing and rendering allowlisted personal artifacts without mounting a filesystem on another device.
 
 Version: `v0.1.0`
 
@@ -56,12 +56,16 @@ Registry fields: `title`, `path`, `root_id`, `rel_path`, `kind`, `created_at`, `
 
 ## Renderers
 
-- Markdown is escaped, lightly rendered to HTML, and includes a source toggle.
+- Markdown renders through `markdown-it` with raw HTML disabled, linkify enabled, readable fenced code blocks, inline code, and a source toggle.
 - HTML renders in a sandboxed iframe through an isolated route with a CSP sandbox.
 - Images render inline.
 - PDFs render through browser embed.
 - Text/log/diff/json/code render as monospace previews.
 - Unknown or binary files show metadata with raw view/download.
+
+## Dependencies
+
+- `markdown-it@14.2.0` powers Markdown previews. New dependency versions should respect the project dependency policy and avoid releases less than one month old.
 
 ## Safety Model
 
