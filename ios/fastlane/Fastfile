@@ -1,0 +1,191 @@
+# Artifact Gateway — hands-free TestFlight delivery.
+#
+#   fastlane beta        # ensure app record -> match (own keychain) -> gym -> pilot
+#   fastlane build_ipa   # just produce a signed App Store .ipa (no upload)
+#
+# Credentials (all 0600, see ~/.config/fastlane/README.md):
+#   ~/.config/fastlane/asc-api-key.json   App Store Connect API key
+#   ~/.config/fastlane/match-password     match repo passphrase (auto-loaded)
+#   ~/.config/fastlane/keychain-password  dedicated signing keychain password
+#
+# Design notes (inherited from the NoteStream pipeline):
+# - Signing NEVER touches the login keychain: match installs into a dedicated
+#   "fastlane_signing" keychain so headless sessions work.
+# - CFBundleVersion is the epoch at build time -> every upload is unique.
+# - App-record creation: POST /v1/apps is 403 from the public API. The bundle
+#   id must be registered via ConnectAPI BundleId.create FIRST, then
+#   create_app_online (cached spaceship session) with skip_devcenter: true.
+
+default_platform(:ios)
+
+APP_ID        = "com.ideaflow.artifactgateway"
+TEAM_ID       = "JESMXK96LG"
+APP_NAME      = "Artifact Gateway"
+APP_NAME_ALT  = "Personal Artifact Gateway"   # fallback if APP_NAME is taken globally
+SKU           = "artifact-gateway-ios"
+APPLE_ID_USER = "jacob@ideapad.io"
+API_KEY_PATH  = File.expand_path("~/.config/fastlane/asc-api-key.json")
+KEYCHAIN_NAME = "fastlane_signing"
+IPA_PATH      = "build/fastlane/ArtifactGateway.ipa"
+
+def secret(path)
+  File.read(File.expand_path(path)).strip
+end
+
+platform :ios do
+  desc "Verify the App Store Connect app record exists; create it if a session allows"
+  lane :ensure_app do
+    require "spaceship"
+    Spaceship::ConnectAPI.token = Spaceship::ConnectAPI::Token.from_json_file(API_KEY_PATH)
+    app = Spaceship::ConnectAPI::App.find(APP_ID)
+    if app
+      UI.success("App record exists: '#{app.name}' (id #{app.id})")
+    else
+      # Register the bundle id via the API BEFORE create_app_online with
+      # skip_devcenter — otherwise Apple returns a bare 'Server error got 500'.
+      existing = Spaceship::ConnectAPI::BundleId.all.find { |b| b.identifier == APP_ID }
+      unless existing
+        Spaceship::ConnectAPI::BundleId.create(name: "Artifact Gateway iOS", identifier: APP_ID)
+        UI.success("Registered bundle id #{APP_ID}")
+      end
+      begin
+        create_app_online(username: APPLE_ID_USER, app_identifier: APP_ID,
+                          app_name: APP_NAME, sku: SKU, language: "en-US",
+                          app_version: "1.0", platforms: ["ios"], skip_devcenter: true)
+      rescue => e
+        raise e unless e.message =~ /name.*(taken|already|unavailable)/i
+        UI.important("App name '#{APP_NAME}' taken — retrying as '#{APP_NAME_ALT}'")
+        create_app_online(username: APPLE_ID_USER, app_identifier: APP_ID,
+                          app_name: APP_NAME_ALT, sku: SKU, language: "en-US",
+                          app_version: "1.0", platforms: ["ios"], skip_devcenter: true)
+      end
+    end
+  end
+
+  desc "Fetch/create the App Store signing cert + profile into a dedicated keychain"
+  lane :certs do
+    kc_password = secret("~/.config/fastlane/keychain-password")
+    ENV["MATCH_PASSWORD"] ||= secret("~/.config/fastlane/match-password")
+
+    kc_path = File.expand_path("~/Library/Keychains/#{KEYCHAIN_NAME}-db")
+    if File.exist?(kc_path)
+      unlock_keychain(path: kc_path, password: kc_password,
+                      add_to_search_list: true, set_default: false)
+    else
+      create_keychain(name: KEYCHAIN_NAME, password: kc_password,
+                      unlock: true, timeout: 21_600, lock_when_sleeps: false,
+                      add_to_search_list: true, default_keychain: false)
+    end
+
+    match(
+      type: "appstore",
+      api_key_path: API_KEY_PATH,
+      keychain_name: KEYCHAIN_NAME,
+      keychain_password: kc_password
+    )
+  end
+
+  desc "Build a signed App Store .ipa (no upload)"
+  lane :build_ipa do
+    certs
+    build_number = Time.now.to_i.to_s
+    profile_name = "match AppStore #{APP_ID}"
+
+    Dir.chdir("..") { sh("xcodegen generate") }
+
+    # Force Apple's /usr/bin/rsync (Homebrew rsync breaks -exportArchive).
+    ENV["PATH"] = "/usr/bin:#{ENV['PATH']}" unless ENV["PATH"].to_s.split(":").first == "/usr/bin"
+
+    gym(
+      project: "ArtifactGateway.xcodeproj",
+      scheme: "ArtifactGateway",
+      configuration: "Release",
+      export_method: "app-store",
+      output_directory: "build/fastlane",
+      output_name: "ArtifactGateway",
+      clean: true,
+      xcargs: [
+        "CURRENT_PROJECT_VERSION=#{build_number}",
+        "CODE_SIGN_STYLE=Manual",
+        "CODE_SIGN_IDENTITY='Apple Distribution'",
+        "PROVISIONING_PROFILE_SPECIFIER='#{profile_name}'",
+        "DEVELOPMENT_TEAM=#{TEAM_ID}",
+        "OTHER_CODE_SIGN_FLAGS='--keychain #{File.expand_path("~/Library/Keychains/#{KEYCHAIN_NAME}-db")}'"
+      ].join(" "),
+      export_options: {
+        method: "app-store-connect",
+        teamID: TEAM_ID,
+        signingStyle: "manual",
+        provisioningProfiles: { APP_ID => profile_name },
+        uploadSymbols: true
+      }
+    )
+    UI.success("Signed ipa at #{IPA_PATH} (build #{build_number})")
+  end
+
+  desc "Ensure an internal TestFlight group exists with Jacob in it"
+  lane :testflight_internal do
+    require "spaceship"
+    Spaceship::ConnectAPI.token = Spaceship::ConnectAPI::Token.from_json_file(API_KEY_PATH)
+    app = Spaceship::ConnectAPI::App.find(APP_ID)
+    UI.user_error!("No app record for #{APP_ID}") unless app
+
+    internal = app.get_beta_groups.find(&:is_internal_group)
+    if internal.nil?
+      UI.important("No internal group yet (appears after the first build finishes processing). " \
+                   "Re-run `fastlane testflight_internal` once the build shows Ready to Test.")
+      next
+    end
+    UI.success("Internal group ready: '#{internal.name}'")
+
+    [
+      { email: APPLE_ID_USER,        firstName: "Jacob", lastName: "Cole" },
+      { email: "tmad4000@gmail.com", firstName: "Jacob", lastName: "Cole" },
+    ].each do |tester|
+      begin
+        internal.post_bulk_beta_tester_assignments(beta_testers: [tester])
+        UI.success("#{tester[:email]} added as internal tester")
+      rescue => e
+        UI.important("Could NOT add #{tester[:email]} (#{e.message.to_s[0, 160]})")
+      end
+    end
+  end
+
+  desc "Build and upload to TestFlight (creates app record if possible)"
+  lane :beta do
+    ensure_app
+    build_ipa
+
+    pilot(
+      api_key_path: API_KEY_PATH,
+      ipa: IPA_PATH,
+      skip_waiting_for_build_processing: true,
+      distribute_external: false,
+      notify_external_testers: false
+    )
+
+    begin
+      testflight_internal
+    rescue => e
+      UI.important("Internal-group setup failed (non-fatal): #{e.message.to_s[0, 200]}")
+    end
+
+    UI.success("Uploaded — build appears in TestFlight after Apple-side processing.")
+  end
+
+  desc "Report the latest build's processing state"
+  lane :build_status do
+    require "spaceship"
+    Spaceship::ConnectAPI.token = Spaceship::ConnectAPI::Token.from_json_file(API_KEY_PATH)
+    app = Spaceship::ConnectAPI::App.find(APP_ID)
+    builds = app.get_builds(includes: "preReleaseVersion")
+    if builds.empty?
+      UI.important("No builds visible yet (still ingesting).")
+    else
+      b = builds.first
+      UI.message("BUILD: v#{b.version} state=#{b.processing_state} expired=#{b.expired}")
+    end
+    grp = app.get_beta_groups.find(&:is_internal_group)
+    UI.message("INTERNAL GROUP: #{grp ? grp.name : 'not created yet (appears after processing)'}")
+  end
+end

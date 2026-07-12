@@ -1,0 +1,7 @@
+git_url("git@github.com:tmad4000/ios-certificates.git")
+storage_mode("git")
+type("appstore")
+app_identifier(["com.ideaflow.artifactgateway"])
+team_id("JESMXK96LG")
+readonly(false)
+# MATCH_PASSWORD comes from ~/.config/fastlane/match-password (exported by the beta lane).
