@@ -1,6 +1,6 @@
 # Artifact Gateway
 
-Private-first local web gateway for browsing an allowlisted folder of Markdown notes, reports, HTML artifacts, images, PDFs, and raw files from another device. It is designed for small LLM Wiki folders on a private machine, with optional access through an existing Tailscale tailnet.
+Private-first local web gateway for browsing an allowlisted folder of Markdown notes, reports, HTML artifacts, images, PDFs, text files, source files, and arbitrary raw files from another device. It is designed for small LLM Wiki folders on a private machine, with optional access through an existing Tailscale tailnet.
 
 Version: `v0.1.0`
 
@@ -109,12 +109,16 @@ Registry fields: `title`, `path`, `root_id`, `rel_path`, `kind`, `created_at`, `
 
 ## Renderers
 
+Every file opened through `/root/:rootId/...` gets a browser detail page first. Raw browser-native file responses and forced downloads are explicit secondary actions.
+
 - Markdown renders through `markdown-it` with raw HTML disabled, linkify enabled, readable fenced code blocks, inline code, and a source toggle. Relative Markdown links are rewritten to gateway browse routes, and relative image sources are rewritten to gateway raw-file routes when they stay within the same allowlisted root.
 - HTML renders in a sandboxed iframe through an isolated route with a CSP sandbox.
 - Images render inline.
 - PDFs render through browser embed.
-- Text/log/diff/json/code render as monospace previews.
-- Unknown or binary files show metadata with raw view/download.
+- Text/log/diff/json/jsonl/csv/tsv/yaml/source files render as monospace previews.
+- Unknown files show metadata and use a universal fallback: UTF-8/text-like first chunks render in a `<pre>` preview, while binary files show a small hex/ascii preview.
+- `/raw/...` returns the browser-native raw response without forcing attachment.
+- `/download/...` sets `Content-Disposition: attachment` so downloading is deliberate.
 
 Current wiki-browser limitation: Markdown backlinks, search, heading anchors, graph navigation, and frontmatter-aware rendering are not implemented. This is a safe folder browser with useful previews, not a full wiki engine.
 

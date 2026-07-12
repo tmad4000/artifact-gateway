@@ -26,6 +26,14 @@ const md = new MarkdownIt({
   }
 });
 
+const TEXT_EXTENSIONS = new Set([
+  ".txt", ".log", ".diff", ".patch", ".json", ".jsonl", ".csv", ".tsv", ".yaml", ".yml",
+  ".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".css", ".scss", ".sass", ".less",
+  ".sh", ".bash", ".zsh", ".fish", ".py", ".rb", ".php", ".java", ".c", ".cc", ".cpp",
+  ".h", ".hpp", ".cs", ".go", ".rs", ".swift", ".kt", ".kts", ".sql", ".xml", ".toml",
+  ".ini", ".conf", ".cfg", ".env", ".gitignore", ".dockerignore"
+]);
+
 export function loadConfig() {
   const configPath = process.env.GATEWAY_CONFIG
     ? path.resolve(expandHome(process.env.GATEWAY_CONFIG))
@@ -109,7 +117,7 @@ function kind(file) {
   if ([".html", ".htm"].includes(ext)) return "html";
   if ([".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg"].includes(ext)) return "image";
   if (ext === ".pdf") return "pdf";
-  if ([".txt", ".log", ".diff", ".patch", ".json", ".jsonl", ".csv", ".tsv", ".yaml", ".yml", ".js", ".mjs", ".ts", ".css", ".sh", ".py"].includes(ext)) return "text";
+  if (TEXT_EXTENSIONS.has(ext) || TEXT_EXTENSIONS.has(path.basename(file).toLowerCase())) return "text";
   return "binary";
 }
 
@@ -122,6 +130,13 @@ function contentType(file) {
     ".txt": "text/plain; charset=utf-8",
     ".log": "text/plain; charset=utf-8",
     ".json": "application/json; charset=utf-8",
+    ".jsonl": "application/x-ndjson; charset=utf-8",
+    ".csv": "text/csv; charset=utf-8",
+    ".tsv": "text/tab-separated-values; charset=utf-8",
+    ".yaml": "application/yaml; charset=utf-8",
+    ".yml": "application/yaml; charset=utf-8",
+    ".diff": "text/x-diff; charset=utf-8",
+    ".patch": "text/x-diff; charset=utf-8",
     ".pdf": "application/pdf",
     ".png": "image/png",
     ".jpg": "image/jpeg",
@@ -130,7 +145,13 @@ function contentType(file) {
     ".webp": "image/webp",
     ".svg": "image/svg+xml",
     ".css": "text/css; charset=utf-8",
-    ".js": "text/javascript; charset=utf-8"
+    ".js": "text/javascript; charset=utf-8",
+    ".mjs": "text/javascript; charset=utf-8",
+    ".cjs": "text/javascript; charset=utf-8",
+    ".ts": "text/typescript; charset=utf-8",
+    ".tsx": "text/typescript; charset=utf-8",
+    ".py": "text/x-python; charset=utf-8",
+    ".sh": "text/x-shellscript; charset=utf-8"
   }[ext] || "application/octet-stream";
 }
 
@@ -186,17 +207,79 @@ function markdown(src, rootId, rel) {
   return md.render(src, { rootId, rel });
 }
 
-function readPreview(file) {
-  const max = 512 * 1024;
+function readPreview(file, max = 512 * 1024) {
+  const bytes = readBytes(file, max);
+  return { ...bytes, text: decodeUtf8(bytes.buffer) };
+}
+
+function readBytes(file, max = 512 * 1024) {
   const fd = fs.openSync(file, "r");
   try {
     const st = fs.fstatSync(fd);
     const buf = Buffer.alloc(Math.min(st.size, max));
     fs.readSync(fd, buf, 0, buf.length, 0);
-    return { text: buf.toString("utf8"), truncated: st.size > max };
+    return { buffer: buf, truncated: st.size > max, size: st.size };
   } finally {
     fs.closeSync(fd);
   }
+}
+
+function decodeUtf8(buf) {
+  return new TextDecoder("utf-8").decode(buf);
+}
+
+function isTextLike(buf) {
+  if (buf.length === 0) return true;
+  if (buf.includes(0)) return false;
+  try {
+    new TextDecoder("utf-8", { fatal: true }).decode(buf);
+  } catch {
+    return false;
+  }
+  let suspicious = 0;
+  for (const byte of buf) {
+    const isControl = byte < 0x20 && ![0x09, 0x0a, 0x0d, 0x0c, 0x08].includes(byte);
+    if (isControl) suspicious += 1;
+  }
+  return suspicious / buf.length < 0.02;
+}
+
+function hexPreview(buf, max = 256) {
+  const sample = buf.subarray(0, Math.min(buf.length, max));
+  const lines = [];
+  for (let offset = 0; offset < sample.length; offset += 16) {
+    const chunk = sample.subarray(offset, offset + 16);
+    const hex = Array.from(chunk).map((byte) => byte.toString(16).padStart(2, "0")).join(" ").padEnd(47, " ");
+    const ascii = Array.from(chunk).map((byte) => byte >= 0x20 && byte <= 0x7e ? String.fromCharCode(byte) : ".").join("");
+    lines.push(`${offset.toString(16).padStart(8, "0")}  ${hex}  ${ascii}`);
+  }
+  return lines.join("\n") || "(empty file)";
+}
+
+function attachmentHeader(filename) {
+  const fallback = path.basename(filename).replace(/[^\w .()[\]-]/g, "_") || "download";
+  return `attachment; filename="${fallback}"; filename*=UTF-8''${encodeURIComponent(path.basename(filename))}`;
+}
+
+function metadataList({ name, k, type, size, rel }) {
+  return `<dl class="meta">
+    <div><dt>Name</dt><dd>${esc(name)}</dd></div>
+    <div><dt>Kind</dt><dd>${esc(k)}</dd></div>
+    <div><dt>MIME</dt><dd>${esc(type)}</dd></div>
+    <div><dt>Size</dt><dd>${size.toLocaleString()} bytes</dd></div>
+    <div><dt>Path</dt><dd><code>${esc(rel)}</code></dd></div>
+  </dl>`;
+}
+
+function fallbackPreview(file, st, k, type, rel) {
+  const sample = readBytes(file, 64 * 1024);
+  const meta = metadataList({ name: path.basename(file), k, type, size: st.size, rel });
+  if (isTextLike(sample.buffer)) {
+    const text = decodeUtf8(sample.buffer);
+    const note = sample.truncated ? `<p class="muted">Showing the first ${sample.buffer.length.toLocaleString()} bytes.</p>` : "";
+    return `${meta}<p class="muted">No dedicated renderer matched this file, but its first chunk looks like UTF-8 text.</p>${note}<pre>${esc(text)}</pre>`;
+  }
+  return `${meta}<p class="muted">No dedicated renderer matched this file, and its first bytes look binary. Showing a hex/ascii preview so the file can still be inspected in the browser.</p><pre class="hex">${esc(hexPreview(sample.buffer))}</pre>`;
 }
 
 function registerArtifact(absPath, opts = {}) {
@@ -289,14 +372,17 @@ async function handler(req, res) {
     if (req.method === "GET" && url.pathname === "/help") {
       return send(res, 200, shell(req, "Help", `<section class="panel"><h1>Help</h1><p>Start: <code>npm start</code></p><p>Tailscale: <code>${esc(tailscaleNote())}</code></p><p>Only paths under <code>gateway.config.json</code> roots are served.</p></section>`));
     }
-    if (req.method === "GET" && ["root", "raw", "isolated"].includes(parts[0])) {
+    if (req.method === "GET" && ["root", "raw", "isolated", "download"].includes(parts[0])) {
       const rootId = parts[1];
       const rel = parts.slice(2).join("/");
       const r = resolveSafe(rootId, rel);
       const st = fs.statSync(r.abs);
-      if (parts[0] === "raw" || parts[0] === "isolated") {
+      if (parts[0] === "raw" || parts[0] === "isolated" || parts[0] === "download") {
         if (!st.isFile()) return send(res, 404, "Not found", "text/plain");
-        const headers = parts[0] === "isolated" ? { "Content-Security-Policy": "sandbox", "Referrer-Policy": "no-referrer" } : {};
+        const headers = {
+          ...(parts[0] === "isolated" ? { "Content-Security-Policy": "sandbox", "Referrer-Policy": "no-referrer" } : {}),
+          ...(parts[0] === "download" ? { "Content-Disposition": attachmentHeader(r.abs) } : {})
+        };
         res.writeHead(200, { "Content-Type": contentType(r.abs), "Content-Length": st.size, "X-Content-Type-Options": "nosniff", ...headers });
         return fs.createReadStream(r.abs).pipe(res);
       }
@@ -309,8 +395,10 @@ async function handler(req, res) {
         return send(res, 200, shell(req, r.root.label, `<section class="panel"><p class="crumb">/${esc(rootId)}/${esc(r.rel)}</p><h1>${esc(r.rel || r.root.label)}</h1>${parent}${rows || `<p class="empty">Empty.</p>`}</section>`));
       }
       const k = kind(r.abs);
+      const type = contentType(r.abs);
       const raw = fileUrl("raw", rootId, r.rel);
-      let preview = `<p class="empty">Binary or unknown file. Use raw view.</p>`;
+      const download = fileUrl("download", rootId, r.rel);
+      let preview = fallbackPreview(r.abs, st, k, type, r.rel);
       if (k === "markdown") {
         const p = readPreview(r.abs);
         preview = `<article class="markdown">${markdown(p.text, rootId, r.rel)}</article><details><summary>Source</summary><pre>${esc(p.text)}</pre></details>`;
@@ -318,7 +406,7 @@ async function handler(req, res) {
       else if (k === "image") preview = `<img class="preview" src="${raw}" alt="">`;
       else if (k === "pdf") preview = `<embed src="${raw}" type="application/pdf">`;
       else if (k === "text") preview = `<pre>${esc(readPreview(r.abs).text)}</pre>`;
-      return send(res, 200, shell(req, path.basename(r.abs), `<section class="panel"><p class="crumb">/${esc(rootId)}/${esc(r.rel)}</p><h1>${esc(path.basename(r.abs))}</h1><p>${esc(k)} · ${st.size.toLocaleString()} bytes</p><div class="actions"><a href="${raw}">Raw</a><form method="post" action="/api/register"><input type="hidden" name="path" value="${esc(r.abs)}"><input type="hidden" name="title" value="${esc(path.basename(r.abs))}"><button>Register</button></form></div>${preview}</section>`));
+      return send(res, 200, shell(req, path.basename(r.abs), `<section class="panel"><p class="crumb">/${esc(rootId)}/${esc(r.rel)}</p><h1>${esc(path.basename(r.abs))}</h1><p>${esc(k)} · ${esc(type)} · ${st.size.toLocaleString()} bytes</p><div class="actions"><a href="${raw}">Raw</a><a href="${download}">Download</a><form method="post" action="/api/register"><input type="hidden" name="path" value="${esc(r.abs)}"><input type="hidden" name="title" value="${esc(path.basename(r.abs))}"><button>Register</button></form></div>${preview}</section>`));
     }
     return send(res, 404, "Not found", "text/plain");
   } catch (err) {
