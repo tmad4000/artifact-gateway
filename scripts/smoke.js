@@ -12,10 +12,14 @@ function get(path) {
     const req = http.get({ host: "127.0.0.1", port, path }, (res) => {
       const chunks = [];
       res.on("data", (chunk) => chunks.push(chunk));
-      res.on("end", () => resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString("utf8") }));
+      res.on("end", () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks).toString("utf8") }));
     });
     req.on("error", reject);
   });
+}
+
+function routeRel(rootPath, filePath) {
+  return path.relative(rootPath, filePath).split(path.sep).map(encodeURIComponent).join("/");
 }
 
 async function main() {
@@ -70,6 +74,12 @@ async function main() {
     ""
   ].join("\n"));
   const tempRel = path.relative(root.realPath, tempFile).split(path.sep).map(encodeURIComponent).join("/");
+  const textFile = path.join(tempDir, "captain.txt");
+  fs.writeFileSync(textFile, "Plain text should render inline for the captain.\n");
+  const noExtFile = path.join(tempDir, "llm-wiki-note");
+  fs.writeFileSync(noExtFile, "No extension, but clearly UTF-8 text.\n");
+  const binaryFile = path.join(tempDir, "artifact.bin");
+  fs.writeFileSync(binaryFile, Buffer.from([0x00, 0x01, 0x02, 0x48, 0x65, 0x6c, 0x6c, 0x6f, 0xff]));
 
   await new Promise((resolve) => server.listen(port, "127.0.0.1", resolve));
   const health = await get("/api/health");
@@ -77,6 +87,11 @@ async function main() {
   const home = await get("/");
   const traversal = await get(`/root/${encodeURIComponent(root.id)}/../../../../etc/passwd`);
   const markdown = await get(`/root/${encodeURIComponent(root.id)}/${tempRel}`);
+  const text = await get(`/root/${encodeURIComponent(root.id)}/${routeRel(root.realPath, textFile)}`);
+  const noExt = await get(`/root/${encodeURIComponent(root.id)}/${routeRel(root.realPath, noExtFile)}`);
+  const binary = await get(`/root/${encodeURIComponent(root.id)}/${routeRel(root.realPath, binaryFile)}`);
+  const rawText = await get(`/raw/${encodeURIComponent(root.id)}/${routeRel(root.realPath, textFile)}`);
+  const download = await get(`/download/${encodeURIComponent(root.id)}/${routeRel(root.realPath, textFile)}`);
 
   const checks = [
     ["missing config fails clearly", missingConfig.status !== 0 && missingConfig.stderr.includes("Missing config file")],
@@ -90,7 +105,12 @@ async function main() {
     ["markdown inline code", markdown.status === 200 && markdown.body.includes("<code>inline code</code>")],
     ["markdown fences not paragraphs", markdown.status === 200 && !markdown.body.includes("<p>```js</p>") && !markdown.body.includes("<p>```</p>")],
     ["markdown relative links", markdown.status === 200 && markdown.body.includes('/root/llmwiki/notes/linked.md')],
-    ["markdown relative images", markdown.status === 200 && markdown.body.includes('/raw/llmwiki/notes/image.png')]
+    ["markdown relative images", markdown.status === 200 && markdown.body.includes('/raw/llmwiki/notes/image.png')],
+    ["txt renders inline detail page", text.status === 200 && text.headers["content-type"].includes("text/html") && text.body.includes("<pre>") && text.body.includes("Plain text should render inline") && text.body.includes(">Download<")],
+    ["no-extension text renders via heuristic", noExt.status === 200 && noExt.headers["content-type"].includes("text/html") && noExt.body.includes("looks like UTF-8 text") && noExt.body.includes("No extension, but clearly UTF-8 text.")],
+    ["binary root route renders html hex preview", binary.status === 200 && binary.headers["content-type"].includes("text/html") && binary.body.includes("hex/ascii preview") && binary.body.includes("00000000")],
+    ["raw route is not forced attachment", rawText.status === 200 && !rawText.headers["content-disposition"] && rawText.body.includes("Plain text should render inline")],
+    ["download route is attachment", download.status === 200 && String(download.headers["content-disposition"] || "").startsWith("attachment;") && download.body.includes("Plain text should render inline")]
   ];
 
   for (const [name, ok] of checks) {
