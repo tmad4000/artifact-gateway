@@ -1,0 +1,273 @@
+import fs from "node:fs";
+import http from "node:http";
+import path from "node:path";
+import { execFile } from "node:child_process";
+import { fileURLToPath } from "node:url";
+
+const ROOT = process.cwd();
+const CONFIG_PATH = path.join(ROOT, "gateway.config.json");
+const REGISTRY_DIR = path.join(ROOT, ".gateway");
+const REGISTRY_PATH = path.join(REGISTRY_DIR, "artifacts.json");
+const PUBLIC_DIR = path.join(ROOT, "public");
+
+function esc(s) {
+  return String(s).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&#39;");
+}
+
+export function loadConfig() {
+  const config = JSON.parse(fs.readFileSync(CONFIG_PATH, "utf8"));
+  config.port = Number(process.env.PORT || config.port || 9476);
+  config.version = config.version || "0.1.0";
+  config.roots = (config.roots || []).map((root) => {
+    const exists = fs.existsSync(root.path);
+    return { ...root, exists, realPath: exists ? fs.realpathSync(root.path) : root.path };
+  });
+  return config;
+}
+
+const config = loadConfig();
+
+function registry() {
+  fs.mkdirSync(REGISTRY_DIR, { recursive: true, mode: 0o700 });
+  if (!fs.existsSync(REGISTRY_PATH)) fs.writeFileSync(REGISTRY_PATH, "[]\n", { mode: 0o600 });
+  return JSON.parse(fs.readFileSync(REGISTRY_PATH, "utf8") || "[]");
+}
+
+function writeRegistry(items) {
+  fs.mkdirSync(REGISTRY_DIR, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(REGISTRY_PATH, `${JSON.stringify(items, null, 2)}\n`, { mode: 0o600 });
+}
+
+function rootById(id) {
+  return config.roots.find((root) => root.id === id);
+}
+
+export function resolveSafe(rootId, rel = "") {
+  const root = rootById(rootId);
+  if (!root) throw Object.assign(new Error("Unknown root"), { status: 404 });
+  if (!root.exists) throw Object.assign(new Error("Root is not present"), { status: 404 });
+  if (String(rel).includes("\0")) throw Object.assign(new Error("Invalid path"), { status: 400 });
+  const abs = path.resolve(root.realPath, String(rel).replace(/^\/+/, ""));
+  let real;
+  try {
+    real = fs.realpathSync(abs);
+  } catch {
+    throw Object.assign(new Error("Path not found"), { status: 404 });
+  }
+  const safeRel = path.relative(root.realPath, real);
+  if (safeRel.startsWith("..") || path.isAbsolute(safeRel)) {
+    throw Object.assign(new Error("Path outside allowlisted root"), { status: 403 });
+  }
+  return { root, abs: real, rel: safeRel === "" ? "" : safeRel };
+}
+
+export function findRootFor(absPath) {
+  const real = fs.realpathSync(path.resolve(absPath));
+  for (const root of config.roots) {
+    if (!root.exists) continue;
+    const rel = path.relative(root.realPath, real);
+    if (rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel))) return { root, real, rel };
+  }
+  return null;
+}
+
+function kind(file) {
+  const ext = path.extname(file).toLowerCase();
+  if ([".md", ".markdown"].includes(ext)) return "markdown";
+  if ([".html", ".htm"].includes(ext)) return "html";
+  if ([".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg"].includes(ext)) return "image";
+  if (ext === ".pdf") return "pdf";
+  if ([".txt", ".log", ".diff", ".patch", ".json", ".jsonl", ".csv", ".tsv", ".yaml", ".yml", ".js", ".mjs", ".ts", ".css", ".sh", ".py"].includes(ext)) return "text";
+  return "binary";
+}
+
+function contentType(file) {
+  const ext = path.extname(file).toLowerCase();
+  return {
+    ".html": "text/html; charset=utf-8",
+    ".htm": "text/html; charset=utf-8",
+    ".md": "text/markdown; charset=utf-8",
+    ".txt": "text/plain; charset=utf-8",
+    ".log": "text/plain; charset=utf-8",
+    ".json": "application/json; charset=utf-8",
+    ".pdf": "application/pdf",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+    ".svg": "image/svg+xml",
+    ".css": "text/css; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8"
+  }[ext] || "application/octet-stream";
+}
+
+function encodeRel(rel) {
+  return String(rel).split("/").map(encodeURIComponent).join("/");
+}
+
+function fileUrl(prefix, rootId, rel = "") {
+  return `/${prefix}/${encodeURIComponent(rootId)}${rel ? `/${encodeRel(rel)}` : ""}`;
+}
+
+function markdown(src) {
+  return esc(src).split(/\r?\n/).map((line) => {
+    if (/^###\s+/.test(line)) return `<h3>${line.replace(/^###\s+/, "")}</h3>`;
+    if (/^##\s+/.test(line)) return `<h2>${line.replace(/^##\s+/, "")}</h2>`;
+    if (/^#\s+/.test(line)) return `<h1>${line.replace(/^#\s+/, "")}</h1>`;
+    if (/^[-*]\s+/.test(line)) return `<p>• ${line.replace(/^[-*]\s+/, "")}</p>`;
+    if (!line.trim()) return "";
+    return `<p>${line.replace(/`([^`]+)`/g, "<code>$1</code>")}</p>`;
+  }).join("\n");
+}
+
+function readPreview(file) {
+  const max = 512 * 1024;
+  const fd = fs.openSync(file, "r");
+  try {
+    const st = fs.fstatSync(fd);
+    const buf = Buffer.alloc(Math.min(st.size, max));
+    fs.readSync(fd, buf, 0, buf.length, 0);
+    return { text: buf.toString("utf8"), truncated: st.size > max };
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function registerArtifact(absPath, opts = {}) {
+  const match = findRootFor(absPath);
+  if (!match) throw new Error(`Path is not under an allowlisted root: ${absPath}`);
+  const items = registry();
+  const item = {
+    id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+    title: opts.title || path.basename(match.real),
+    path: match.real,
+    root_id: match.root.id,
+    rel_path: match.rel,
+    kind: opts.kind || kind(match.real),
+    created_at: new Date().toISOString(),
+    tags: opts.tags ? String(opts.tags).split(",").map((t) => t.trim()).filter(Boolean) : [],
+    source_project: opts.source_project || "",
+    source_task: opts.source_task || "",
+    source_agent: opts.source_agent || "",
+    notes: opts.notes || ""
+  };
+  items.unshift(item);
+  writeRegistry(items);
+  return item;
+}
+
+export { registry, registerArtifact, kind };
+
+function send(res, status, body, type = "text/html; charset=utf-8", headers = {}) {
+  res.writeHead(status, { "Content-Type": type, "X-Content-Type-Options": "nosniff", ...headers });
+  res.end(body);
+}
+
+function tailscaleNote() {
+  return `tailscale serve --bg --https=${config.port} http://127.0.0.1:${config.port}`;
+}
+
+function shell(req, title, body, active = "") {
+  const local = `http://${req.headers.host || `127.0.0.1:${config.port}`}`;
+  return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(title)} · Artifact Gateway</title><link rel="stylesheet" href="/public/styles.css"></head><body>
+  <header><a class="brand" href="/">Artifact Gateway <small>v${esc(config.version)}</small></a><nav><a class="${active === "/" ? "on" : ""}" href="/">Roots</a><a class="${active === "/artifacts" ? "on" : ""}" href="/artifacts">Artifacts</a><a href="/help">Help</a></nav></header>
+  <main><div class="status"><span>Private local mode</span><span>Local: <code>${esc(local)}</code></span><span>Tailscale: <code>${esc(tailscaleNote())}</code></span></div>${body}</main></body></html>`;
+}
+
+function artifactRow(a) {
+  return `<a class="row" href="${fileUrl("root", a.root_id, a.rel_path)}"><b>${esc(a.title || a.rel_path)}</b><span>${esc(a.kind)} · ${esc(a.source_task || a.root_id || "")}</span></a>`;
+}
+
+async function body(req) {
+  const chunks = [];
+  for await (const c of req) chunks.push(c);
+  const raw = Buffer.concat(chunks).toString("utf8");
+  if ((req.headers["content-type"] || "").includes("json")) return JSON.parse(raw || "{}");
+  return Object.fromEntries(new URLSearchParams(raw).entries());
+}
+
+async function handler(req, res) {
+  try {
+    const url = new URL(req.url, `http://${req.headers.host || "127.0.0.1"}`);
+    const parts = decodeURIComponent(url.pathname).split("/").filter(Boolean);
+    if (req.method === "GET" && url.pathname === "/api/health") return send(res, 200, JSON.stringify({ ok: true, version: config.version }), "application/json; charset=utf-8");
+    if (req.method === "GET" && url.pathname === "/api/roots") return send(res, 200, JSON.stringify(config.roots, null, 2), "application/json; charset=utf-8");
+    if (req.method === "GET" && parts[0] === "public") {
+      const asset = path.resolve(PUBLIC_DIR, parts.slice(1).join("/"));
+      if (!asset.startsWith(PUBLIC_DIR) || !fs.existsSync(asset)) return send(res, 404, "Not found", "text/plain");
+      return send(res, 200, fs.readFileSync(asset), contentType(asset));
+    }
+    if (req.method === "POST" && url.pathname === "/api/register") {
+      const data = await body(req);
+      const item = registerArtifact(data.path, {
+        title: data.title,
+        tags: data.tags,
+        source_project: data.source_project,
+        source_task: data.source_task,
+        source_agent: data.source_agent,
+        notes: data.notes
+      });
+      if ((req.headers.accept || "").includes("json")) return send(res, 201, JSON.stringify(item, null, 2), "application/json; charset=utf-8");
+      res.writeHead(303, { Location: fileUrl("root", item.root_id, item.rel_path) });
+      return res.end();
+    }
+    if (req.method === "GET" && url.pathname === "/") {
+      const roots = config.roots.map((r) => `<a class="card ${r.exists ? "" : "disabled"}" href="${r.exists ? `/root/${encodeURIComponent(r.id)}` : "#"}"><b>${esc(r.label || r.id)}</b><code>${esc(r.path)}</code><span>${r.exists ? "available" : "missing"} · ${esc(r.description || "")}</span></a>`).join("");
+      const recent = registry().slice(0, 8).map(artifactRow).join("") || `<p class="empty">No registered artifacts yet.</p>`;
+      return send(res, 200, shell(req, "Roots", `<section class="hero"><h1>Browse allowlisted personal files and agent artifacts.</h1><div><b>Quick register</b><code>npm run gateway -- register &lt;path&gt; --title "..."</code></div></section><section class="grid"><div><h2>Roots</h2>${roots}</div><div><h2>Recent Artifacts</h2>${recent}</div></section>`, "/"));
+    }
+    if (req.method === "GET" && url.pathname === "/artifacts") {
+      const rows = registry().map(artifactRow).join("") || `<p class="empty">No registered artifacts yet.</p>`;
+      return send(res, 200, shell(req, "Artifacts", `<section class="panel"><h1>Registered Artifacts</h1>${rows}</section>`, "/artifacts"));
+    }
+    if (req.method === "GET" && url.pathname === "/help") {
+      return send(res, 200, shell(req, "Help", `<section class="panel"><h1>Help</h1><p>Start: <code>npm start</code></p><p>Tailscale: <code>${esc(tailscaleNote())}</code></p><p>Only paths under <code>gateway.config.json</code> roots are served.</p></section>`));
+    }
+    if (req.method === "GET" && ["root", "raw", "isolated"].includes(parts[0])) {
+      const rootId = parts[1];
+      const rel = parts.slice(2).join("/");
+      const r = resolveSafe(rootId, rel);
+      const st = fs.statSync(r.abs);
+      if (parts[0] === "raw" || parts[0] === "isolated") {
+        if (!st.isFile()) return send(res, 404, "Not found", "text/plain");
+        const headers = parts[0] === "isolated" ? { "Content-Security-Policy": "sandbox", "Referrer-Policy": "no-referrer" } : {};
+        res.writeHead(200, { "Content-Type": contentType(r.abs), "Content-Length": st.size, "X-Content-Type-Options": "nosniff", ...headers });
+        return fs.createReadStream(r.abs).pipe(res);
+      }
+      if (st.isDirectory()) {
+        const parent = r.rel ? `<a class="row" href="${fileUrl("root", rootId, path.dirname(r.rel) === "." ? "" : path.dirname(r.rel))}"><b>..</b><span>Parent</span></a>` : "";
+        const rows = fs.readdirSync(r.abs, { withFileTypes: true }).filter((e) => !e.name.startsWith(".git")).sort((a, b) => Number(b.isDirectory()) - Number(a.isDirectory()) || a.name.localeCompare(b.name)).slice(0, 500).map((e) => {
+          const child = r.rel ? `${r.rel}/${e.name}` : e.name;
+          return `<a class="row" href="${fileUrl("root", rootId, child)}"><b>${esc(e.name)}</b><span>${e.isDirectory() ? "directory" : kind(e.name)}</span></a>`;
+        }).join("");
+        return send(res, 200, shell(req, r.root.label, `<section class="panel"><p class="crumb">/${esc(rootId)}/${esc(r.rel)}</p><h1>${esc(r.rel || r.root.label)}</h1>${parent}${rows || `<p class="empty">Empty.</p>`}</section>`));
+      }
+      const k = kind(r.abs);
+      const raw = fileUrl("raw", rootId, r.rel);
+      let preview = `<p class="empty">Binary or unknown file. Use raw view.</p>`;
+      if (k === "markdown") {
+        const p = readPreview(r.abs);
+        preview = `<article class="markdown">${markdown(p.text)}</article><details><summary>Source</summary><pre>${esc(p.text)}</pre></details>`;
+      } else if (k === "html") preview = `<iframe sandbox src="${fileUrl("isolated", rootId, r.rel)}"></iframe>`;
+      else if (k === "image") preview = `<img class="preview" src="${raw}" alt="">`;
+      else if (k === "pdf") preview = `<embed src="${raw}" type="application/pdf">`;
+      else if (k === "text") preview = `<pre>${esc(readPreview(r.abs).text)}</pre>`;
+      return send(res, 200, shell(req, path.basename(r.abs), `<section class="panel"><p class="crumb">/${esc(rootId)}/${esc(r.rel)}</p><h1>${esc(path.basename(r.abs))}</h1><p>${esc(k)} · ${st.size.toLocaleString()} bytes</p><div class="actions"><a href="${raw}">Raw</a><form method="post" action="/api/register"><input type="hidden" name="path" value="${esc(r.abs)}"><input type="hidden" name="title" value="${esc(path.basename(r.abs))}"><button>Register</button></form></div>${preview}</section>`));
+    }
+    return send(res, 404, "Not found", "text/plain");
+  } catch (err) {
+    return send(res, err.status || 500, err.status ? err.message : `Server error: ${err.message}`, "text/plain");
+  }
+}
+
+export const server = http.createServer(handler);
+export { config };
+
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  server.listen(config.port, "127.0.0.1", () => {
+    console.log(`Artifact Gateway v${config.version}: http://127.0.0.1:${config.port}/`);
+    console.log(`Tailscale: ${tailscaleNote()}`);
+    execFile("tailscale", ["ip", "-4"], { timeout: 1000 }, () => {});
+  });
+}

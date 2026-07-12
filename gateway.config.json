@@ -1,0 +1,25 @@
+{
+  "version": "0.1.0",
+  "port": 9476,
+  "privacyMode": "local-private",
+  "roots": [
+    {
+      "id": "firstmate-reports",
+      "label": "Firstmate reports",
+      "path": "/Users/jacobcole/.omnara/worktrees/firstmate/sacrament-masses/data",
+      "description": "Agent reports and generated review artifacts."
+    },
+    {
+      "id": "project-docs",
+      "label": "Project docs",
+      "path": "/Users/jacobcole/.omnara/worktrees/firstmate/sacrament-masses/projects",
+      "description": "Local project repositories and documentation."
+    },
+    {
+      "id": "memory",
+      "label": "Memory",
+      "path": "/Users/jacobcole/memory",
+      "description": "Local memory notes, if present."
+    }
+  ]
+}

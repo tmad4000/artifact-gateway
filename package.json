@@ -1,0 +1,15 @@
+{
+  "name": "artifact-gateway",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Private-first local gateway for browsing and rendering allowlisted personal artifacts.",
+  "type": "module",
+  "scripts": {
+    "start": "node server.js",
+    "gateway": "node cli.js",
+    "smoke": "node scripts/smoke.js"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
