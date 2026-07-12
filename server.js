@@ -12,6 +12,7 @@ const REGISTRY_PATH = path.join(REGISTRY_DIR, "artifacts.json");
 const REVIEW_QUEUE_PATH = path.join(REGISTRY_DIR, "review-queue.json");
 const PUBLIC_DIR = path.join(ROOT, "public");
 const WALK_LIMIT = 1200;
+const DEFAULT_VERSION = "0.1.0";
 
 function esc(s) {
   return String(s).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&#39;");
@@ -41,16 +42,20 @@ export function loadConfig() {
     ? path.resolve(expandHome(process.env.GATEWAY_CONFIG))
     : DEFAULT_CONFIG_PATH;
   if (!fs.existsSync(configPath)) {
-    throw new Error([
-      `Missing config file: ${configPath}`,
-      "Copy gateway.config.example.json to gateway.config.json, edit roots to only the folders you want to expose, then restart.",
-      "Or set GATEWAY_CONFIG=/path/to/config.json."
-    ].join("\n"));
+    return {
+      configPath,
+      port: Number(process.env.PORT || 9476),
+      version: DEFAULT_VERSION,
+      privacyMode: "setup-only",
+      setupRequired: true,
+      roots: []
+    };
   }
   const config = JSON.parse(fs.readFileSync(configPath, "utf8"));
   config.configPath = configPath;
   config.port = Number(process.env.PORT || config.port || 9476);
-  config.version = config.version || "0.1.0";
+  config.version = config.version || DEFAULT_VERSION;
+  config.setupRequired = false;
   config.roots = (config.roots || []).map((root) => {
     const configuredPath = expandHome(root.path);
     const resolvedPath = path.resolve(configuredPath);
@@ -528,9 +533,57 @@ function tailscaleNote() {
 
 function shell(req, title, body, active = "") {
   const local = `http://${req.headers.host || `127.0.0.1:${config.port}`}`;
+  const setupLink = `<a class="${active === "/setup" ? "on" : ""}" href="/setup">Setup</a>`;
+  const appLinks = config.setupRequired ? "" : `<a class="${active === "/" ? "on" : ""}" href="/">Roots</a><a class="${active === "/recent" ? "on" : ""}" href="/recent">Recent</a><a class="${active === "/search" ? "on" : ""}" href="/search">Search</a><a class="${active === "/review" ? "on" : ""}" href="/review">Review</a><a class="${active === "/artifacts" ? "on" : ""}" href="/artifacts">Artifacts</a>`;
   return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(title)} · Artifact Gateway</title><link rel="stylesheet" href="/public/styles.css"></head><body>
-  <header><a class="brand" href="/">Artifact Gateway <small>v${esc(config.version)}</small></a><nav><a class="${active === "/" ? "on" : ""}" href="/">Roots</a><a class="${active === "/recent" ? "on" : ""}" href="/recent">Recent</a><a class="${active === "/search" ? "on" : ""}" href="/search">Search</a><a class="${active === "/review" ? "on" : ""}" href="/review">Review</a><a class="${active === "/artifacts" ? "on" : ""}" href="/artifacts">Artifacts</a><a href="/help">Help</a></nav></header>
+  <header><a class="brand" href="/">Artifact Gateway <small>v${esc(config.version)}</small></a><nav>${appLinks}${setupLink}<a class="${active === "/about" ? "on" : ""}" href="/about">About</a><a href="/help">Help</a></nav></header>
   <main><div class="status"><span>Private local mode</span><span>Local: <code>${esc(local)}</code></span><span>Tailscale: <code>${esc(tailscaleNote())}</code></span></div>${body}</main></body></html>`;
+}
+
+function homepageBody() {
+  return `<section class="landing">
+    <div>
+      <p class="eyebrow">Private-first artifact browser</p>
+      <h1>Review LLM Wiki folders and agent outputs from any device on your tailnet.</h1>
+      <p>Artifact Gateway is a small local web app for browsing allowlisted Markdown, HTML, PDFs, images, logs, code, reports, and queued review items without publishing them to a hosted SaaS.</p>
+      <div class="actions"><a href="/setup">Setup</a><a href="/">Open roots</a></div>
+    </div>
+    <aside class="terminal-card"><b>Quick start</b><code>npm install</code><code>npm run gateway -- init --root ~/llmwiki --label "LLM Wiki"</code><code>npm start</code></aside>
+  </section>
+  <section class="feature-grid">
+    <article><b>For LLM Wiki folders</b><p>Browse notes, generated reports, Markdown links, headings, source text, and recent files from a phone, tablet, or another laptop.</p></article>
+    <article><b>For agent artifacts</b><p>Inspect HTML previews, PDFs, images, logs, JSON, diffs, code, and registered outputs under narrow local roots.</p></article>
+    <article><b>For review queues</b><p>Let Omnara, Paseo, phone shortcuts, or agents enqueue URLs and tasks through the local review API.</p></article>
+    <article><b>Why tailnet-first</b><p>Your files stay on the machine running the gateway. It binds to localhost, and Tailscale Serve provides private device access when you opt in.</p></article>
+  </section>
+  <section class="panel"><h2>Safety Model</h2><div class="compact-list"><span>Allowlisted roots only</span><span>No <code>~</code> or <code>/</code> default</span><span>Localhost bind by default</span><span>Tailscale Serve optional</span><span>No public Funnel or internet exposure by default</span><span>Writes only <code>.gateway/*.json</code></span></div></section>`;
+}
+
+function setupBody() {
+  const command = `npm run gateway -- init --root ~/llmwiki --label "LLM Wiki"`;
+  const configStatus = config.setupRequired
+    ? `<span class="warn">Missing config: <code>${esc(config.configPath)}</code></span>`
+    : `<span class="ok">Config loaded: <code>${esc(config.configPath)}</code></span>`;
+  const roots = config.roots.length
+    ? config.roots.map((root) => `<a class="row ${root.exists ? "" : "disabled"}" href="${root.exists ? `/root/${encodeURIComponent(root.id)}` : "#"}"><b>${esc(root.label || root.id)}</b><span>${root.exists ? "available" : "missing"} · <code>${esc(root.path)}</code></span></a>`).join("")
+    : `<p class="empty">No roots configured yet. Setup mode does not expose files.</p>`;
+  return `<section class="panel"><p class="eyebrow">Setup</p><h1>Configure one narrow root, then start the gateway.</h1><p>${configStatus}</p><div class="setup-steps">
+    <div><b>1. Install</b><code>npm install</code></div>
+    <div><b>2. Create config</b><code>${esc(command)}</code></div>
+    <div><b>3. Start locally</b><code>npm start</code></div>
+    <div><b>4. Optional tailnet access</b><code>${esc(tailscaleNote())}</code></div>
+  </div><p class="muted">Use a project folder such as <code>~/llmwiki</code>, <code>~/LLMWiki</code>, or <code>/srv/llmwiki</code>. The init command refuses broad roots like <code>~</code> and <code>/</code>.</p></section>
+  <section class="grid"><div><h2>Configured Roots</h2>${roots}</div><div><h2>Copy-Paste Review API</h2><pre>curl -s -X POST http://127.0.0.1:${esc(config.port)}/api/review \\
+  -H 'content-type: application/json' \\
+  -d '{"title":"Review latest report","url":"https://example.invalid/report","source_app":"agent"}'</pre></div></section>`;
+}
+
+function setupOnly(req, res, url) {
+  if (req.method === "GET" && ["/", "/setup"].includes(url.pathname)) return send(res, 200, shell(req, "Setup", setupBody(), "/setup"));
+  if (req.method === "GET" && url.pathname === "/about") return send(res, 200, shell(req, "About", homepageBody(), "/about"));
+  if (req.method === "GET" && url.pathname === "/help") return send(res, 200, shell(req, "Help", `<section class="panel"><h1>Help</h1><p>Setup mode is active because no config file exists.</p><p>Create one with <code>npm run gateway -- init --root ~/llmwiki --label "LLM Wiki"</code>, then restart with <code>npm start</code>.</p></section>`));
+  if (url.pathname.startsWith("/api/")) return send(res, 503, JSON.stringify({ ok: false, setupRequired: true, configPath: config.configPath }), "application/json; charset=utf-8");
+  return send(res, 404, "Setup required", "text/plain");
 }
 
 function artifactRow(a) {
@@ -591,6 +644,12 @@ async function handler(req, res) {
     const parts = decodeURIComponent(url.pathname).split("/").filter(Boolean);
     if (req.method === "GET" && url.pathname === "/api/health") return send(res, 200, JSON.stringify({ ok: true, version: config.version }), "application/json; charset=utf-8");
     if (req.method === "GET" && url.pathname === "/api/roots") return send(res, 200, JSON.stringify(config.roots, null, 2), "application/json; charset=utf-8");
+    if (req.method === "GET" && parts[0] === "public") {
+      const asset = path.resolve(PUBLIC_DIR, parts.slice(1).join("/"));
+      if (!asset.startsWith(PUBLIC_DIR) || !fs.existsSync(asset)) return send(res, 404, "Not found", "text/plain");
+      return send(res, 200, fs.readFileSync(asset), contentType(asset));
+    }
+    if (config.setupRequired) return setupOnly(req, res, url);
     if (req.method === "GET" && url.pathname === "/api/recent") return send(res, 200, JSON.stringify(recentFiles(url.searchParams.get("root") || ""), null, 2), "application/json; charset=utf-8");
     if (req.method === "GET" && url.pathname === "/api/search") return send(res, 200, JSON.stringify(searchFiles(url.searchParams.get("q") || "", url.searchParams.get("root") || ""), null, 2), "application/json; charset=utf-8");
     if (req.method === "GET" && url.pathname === "/api/review") {
@@ -612,11 +671,6 @@ async function handler(req, res) {
       res.writeHead(303, { Location: "/review" });
       return res.end();
     }
-    if (req.method === "GET" && parts[0] === "public") {
-      const asset = path.resolve(PUBLIC_DIR, parts.slice(1).join("/"));
-      if (!asset.startsWith(PUBLIC_DIR) || !fs.existsSync(asset)) return send(res, 404, "Not found", "text/plain");
-      return send(res, 200, fs.readFileSync(asset), contentType(asset));
-    }
     if (req.method === "POST" && url.pathname === "/api/register") {
       const data = await body(req);
       const item = registerArtifact(data.path, {
@@ -635,6 +689,12 @@ async function handler(req, res) {
       const roots = config.roots.map((r) => `<a class="card ${r.exists ? "" : "disabled"}" href="${r.exists ? `/root/${encodeURIComponent(r.id)}` : "#"}"><b>${esc(r.label || r.id)}</b><code>${esc(r.path)}</code><span>${r.exists ? "available" : "missing"} · ${esc(r.description || "")}</span></a>`).join("");
       const recent = registry().slice(0, 8).map(artifactRow).join("") || `<p class="empty">No registered artifacts yet.</p>`;
       return send(res, 200, shell(req, "Roots", `<section class="hero"><h1>Browse allowlisted personal files and agent artifacts.</h1><div><b>Quick register</b><code>npm run gateway -- register &lt;path&gt; --title "..."</code></div></section><section class="grid"><div><h2>Roots</h2>${roots}</div><div><h2>Recent Artifacts</h2>${recent}</div></section>`, "/"));
+    }
+    if (req.method === "GET" && url.pathname === "/about") {
+      return send(res, 200, shell(req, "About", homepageBody(), "/about"));
+    }
+    if (req.method === "GET" && url.pathname === "/setup") {
+      return send(res, 200, shell(req, "Setup", setupBody(), "/setup"));
     }
     if (req.method === "GET" && url.pathname === "/recent") {
       const rootId = url.searchParams.get("root") || "";
@@ -725,6 +785,7 @@ export { config };
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   server.listen(config.port, "127.0.0.1", () => {
     console.log(`Artifact Gateway v${config.version}: http://127.0.0.1:${config.port}/`);
+    if (config.setupRequired) console.log(`Setup required: run npm run gateway -- init --root ~/llmwiki --label "LLM Wiki"`);
     console.log(`Tailscale: ${tailscaleNote()}`);
     execFile("tailscale", ["ip", "-4"], { timeout: 1000 }, () => {});
   });
