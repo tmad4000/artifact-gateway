@@ -1,10 +1,37 @@
 # Artifact Gateway
 
-Private-first local web gateway for browsing and rendering allowlisted personal artifacts without mounting a filesystem on another device.
+Private-first local web gateway for browsing an allowlisted folder of Markdown notes, reports, HTML artifacts, images, PDFs, and raw files from another device. It is designed for small LLM Wiki folders on a private machine, with optional access through an existing Tailscale tailnet.
 
 Version: `v0.1.0`
 
-## Start
+## Quickstart: LLM Wiki Over Tailscale
+
+On the machine that has the LLM Wiki folder:
+
+```bash
+git clone <repo-url> artifact-gateway
+cd artifact-gateway
+npm install
+cp gateway.config.example.json gateway.config.json
+$EDITOR gateway.config.json
+npm start
+```
+
+Set one root in `gateway.config.json` to the exact wiki folder you want to browse, for example `~/llmwiki`, `~/LLMWiki`, or `/srv/llmwiki`. Do not allowlist your whole home directory.
+
+Then expose the local server privately through Tailscale Serve:
+
+```bash
+tailscale serve --bg --https=9476 http://127.0.0.1:9476
+```
+
+Open it from another device on the same tailnet:
+
+```text
+https://<machine>.<tailnet>.ts.net:9476/
+```
+
+## Local Start
 
 ```bash
 npm start
@@ -16,30 +43,56 @@ Default local URL:
 http://127.0.0.1:9476/
 ```
 
-The server binds to `127.0.0.1` and only reads files under roots in `gateway.config.json`.
+The server binds to `127.0.0.1` and only reads files under roots in your local config.
 
 ## Config
 
-Allowlisted roots live in `gateway.config.json`. Built-in roots:
+Tracked config is an example only:
 
-- Firstmate reports: `/Users/jacobcole/.omnara/worktrees/firstmate/sacrament-masses/data`
-- Project docs: `/Users/jacobcole/.omnara/worktrees/firstmate/sacrament-masses/projects`
-- Memory: `/Users/jacobcole/memory`
+```bash
+cp gateway.config.example.json gateway.config.json
+```
 
-Missing roots are shown as unavailable instead of failing startup.
+`gateway.config.json` is ignored by git so each machine can keep private local paths. You can also point the server at any config file:
+
+```bash
+GATEWAY_CONFIG=/path/to/gateway.config.json npm start
+```
+
+Root paths may use `~`, such as `~/llmwiki`. Missing roots are shown as unavailable instead of failing startup. If no config exists, startup fails with setup instructions rather than exposing a broad default.
+
+Minimal config:
+
+```json
+{
+  "version": "0.1.0",
+  "port": 9476,
+  "privacyMode": "local-private",
+  "roots": [
+    {
+      "id": "llmwiki",
+      "label": "LLM Wiki",
+      "path": "~/llmwiki",
+      "description": "Local LLM Wiki notes and generated reports."
+    }
+  ]
+}
+```
+
+Root IDs are used in URLs. Keep them stable if you bookmark pages.
 
 ## Tailscale
 
-Tailscale is optional. To expose the local server privately to Jacob's tailnet:
+Tailscale is optional. To expose the local server privately to your tailnet:
 
 ```bash
 tailscale serve --bg --https=9476 http://127.0.0.1:9476
 ```
 
-Expected private URL on this machine:
+The private URL usually looks like:
 
 ```text
-https://m5-jacobs-laptop.tailb2a35c.ts.net:9476/
+https://<machine>.<tailnet>.ts.net:9476/
 ```
 
 ## Artifact CLI
@@ -56,12 +109,14 @@ Registry fields: `title`, `path`, `root_id`, `rel_path`, `kind`, `created_at`, `
 
 ## Renderers
 
-- Markdown renders through `markdown-it` with raw HTML disabled, linkify enabled, readable fenced code blocks, inline code, and a source toggle.
+- Markdown renders through `markdown-it` with raw HTML disabled, linkify enabled, readable fenced code blocks, inline code, and a source toggle. Relative Markdown links are rewritten to gateway browse routes, and relative image sources are rewritten to gateway raw-file routes when they stay within the same allowlisted root.
 - HTML renders in a sandboxed iframe through an isolated route with a CSP sandbox.
 - Images render inline.
 - PDFs render through browser embed.
 - Text/log/diff/json/code render as monospace previews.
 - Unknown or binary files show metadata with raw view/download.
+
+Current wiki-browser limitation: Markdown backlinks, search, heading anchors, graph navigation, and frontmatter-aware rendering are not implemented. This is a safe folder browser with useful previews, not a full wiki engine.
 
 ## Dependencies
 
@@ -73,7 +128,8 @@ Registry fields: `title`, `path`, `root_id`, `rel_path`, `kind`, `created_at`, `
 - Path traversal is rejected after realpath resolution.
 - Files outside allowlisted roots cannot be browsed, previewed, downloaded, or registered.
 - The app writes only to `.gateway/artifacts.json`.
-- Local-only by default. Tailscale Serve is private tailnet transport; public/GCP publishing is a later explicit step.
+- Local-only by default. Tailscale Serve is private tailnet transport; public internet publishing is a separate hardening project.
+- Anyone who can access the Tailscale Serve URL can read files under the configured roots. Keep roots narrow and use tailnet/device access controls appropriate for the machine.
 
 ## Smoke
 
@@ -82,6 +138,8 @@ npm run smoke
 curl -s http://127.0.0.1:9476/api/health
 curl -s http://127.0.0.1:9476/api/roots
 ```
+
+The smoke test creates a temporary config and LLM Wiki folder, so it does not depend on machine-local private paths.
 
 ## Future Integrations
 

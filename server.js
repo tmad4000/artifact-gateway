@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import MarkdownIt from "markdown-it";
 
 const ROOT = process.cwd();
-const CONFIG_PATH = path.join(ROOT, "gateway.config.json");
+const DEFAULT_CONFIG_PATH = path.join(ROOT, "gateway.config.json");
 const REGISTRY_DIR = path.join(ROOT, ".gateway");
 const REGISTRY_PATH = path.join(REGISTRY_DIR, "artifacts.json");
 const PUBLIC_DIR = path.join(ROOT, "public");
@@ -27,14 +27,34 @@ const md = new MarkdownIt({
 });
 
 export function loadConfig() {
-  const config = JSON.parse(fs.readFileSync(CONFIG_PATH, "utf8"));
+  const configPath = process.env.GATEWAY_CONFIG
+    ? path.resolve(expandHome(process.env.GATEWAY_CONFIG))
+    : DEFAULT_CONFIG_PATH;
+  if (!fs.existsSync(configPath)) {
+    throw new Error([
+      `Missing config file: ${configPath}`,
+      "Copy gateway.config.example.json to gateway.config.json, edit roots to only the folders you want to expose, then restart.",
+      "Or set GATEWAY_CONFIG=/path/to/config.json."
+    ].join("\n"));
+  }
+  const config = JSON.parse(fs.readFileSync(configPath, "utf8"));
+  config.configPath = configPath;
   config.port = Number(process.env.PORT || config.port || 9476);
   config.version = config.version || "0.1.0";
   config.roots = (config.roots || []).map((root) => {
-    const exists = fs.existsSync(root.path);
-    return { ...root, exists, realPath: exists ? fs.realpathSync(root.path) : root.path };
+    const configuredPath = expandHome(root.path);
+    const resolvedPath = path.resolve(configuredPath);
+    const exists = fs.existsSync(resolvedPath);
+    return { ...root, path: configuredPath, exists, realPath: exists ? fs.realpathSync(resolvedPath) : resolvedPath };
   });
   return config;
+}
+
+function expandHome(value) {
+  const input = String(value || "");
+  if (input === "~") return process.env.HOME || input;
+  if (input.startsWith("~/")) return path.join(process.env.HOME || "", input.slice(2));
+  return input;
 }
 
 const config = loadConfig();
@@ -122,8 +142,48 @@ function fileUrl(prefix, rootId, rel = "") {
   return `/${prefix}/${encodeURIComponent(rootId)}${rel ? `/${encodeRel(rel)}` : ""}`;
 }
 
-function markdown(src) {
-  return md.render(src);
+function splitUrlRef(target) {
+  const hashAt = target.indexOf("#");
+  const beforeHash = hashAt === -1 ? target : target.slice(0, hashAt);
+  const hash = hashAt === -1 ? "" : target.slice(hashAt);
+  const queryAt = beforeHash.indexOf("?");
+  return {
+    pathname: queryAt === -1 ? beforeHash : beforeHash.slice(0, queryAt),
+    query: queryAt === -1 ? "" : beforeHash.slice(queryAt),
+    hash
+  };
+}
+
+function isExternalOrAbsolute(target) {
+  return /^(?:[a-z][a-z0-9+.-]*:|\/\/|#|\/)/i.test(target);
+}
+
+function markdownRoute(target, env, prefix = "root") {
+  if (!target || isExternalOrAbsolute(target)) return target;
+  const { pathname, query, hash } = splitUrlRef(target);
+  if (!pathname) return target;
+  const base = env.rel ? path.posix.dirname(env.rel.split(path.sep).join("/")) : "";
+  const normalized = path.posix.normalize(path.posix.join(base, pathname));
+  if (normalized === ".." || normalized.startsWith("../")) return target;
+  return `${fileUrl(prefix, env.rootId, normalized)}${query}${hash}`;
+}
+
+const defaultLinkOpen = md.renderer.rules.link_open || ((tokens, idx, options, env, self) => self.renderToken(tokens, idx, options));
+md.renderer.rules.link_open = (tokens, idx, options, env, self) => {
+  const hrefIndex = tokens[idx].attrIndex("href");
+  if (hrefIndex >= 0) tokens[idx].attrs[hrefIndex][1] = markdownRoute(tokens[idx].attrs[hrefIndex][1], env, "root");
+  return defaultLinkOpen(tokens, idx, options, env, self);
+};
+
+const defaultImage = md.renderer.rules.image || ((tokens, idx, options, env, self) => self.renderToken(tokens, idx, options));
+md.renderer.rules.image = (tokens, idx, options, env, self) => {
+  const srcIndex = tokens[idx].attrIndex("src");
+  if (srcIndex >= 0) tokens[idx].attrs[srcIndex][1] = markdownRoute(tokens[idx].attrs[srcIndex][1], env, "raw");
+  return defaultImage(tokens, idx, options, env, self);
+};
+
+function markdown(src, rootId, rel) {
+  return md.render(src, { rootId, rel });
 }
 
 function readPreview(file) {
@@ -253,7 +313,7 @@ async function handler(req, res) {
       let preview = `<p class="empty">Binary or unknown file. Use raw view.</p>`;
       if (k === "markdown") {
         const p = readPreview(r.abs);
-        preview = `<article class="markdown">${markdown(p.text)}</article><details><summary>Source</summary><pre>${esc(p.text)}</pre></details>`;
+        preview = `<article class="markdown">${markdown(p.text, rootId, r.rel)}</article><details><summary>Source</summary><pre>${esc(p.text)}</pre></details>`;
       } else if (k === "html") preview = `<iframe sandbox src="${fileUrl("isolated", rootId, r.rel)}"></iframe>`;
       else if (k === "image") preview = `<img class="preview" src="${raw}" alt="">`;
       else if (k === "pdf") preview = `<embed src="${raw}" type="application/pdf">`;

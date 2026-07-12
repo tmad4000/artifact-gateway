@@ -1,0 +1,25 @@
+{
+  "version": "0.1.0",
+  "port": 9476,
+  "privacyMode": "local-private",
+  "roots": [
+    {
+      "id": "llmwiki",
+      "label": "LLM Wiki",
+      "path": "~/llmwiki",
+      "description": "Local LLM Wiki notes and generated Markdown reports."
+    },
+    {
+      "id": "LLMWiki",
+      "label": "LLM Wiki alternate path",
+      "path": "~/LLMWiki",
+      "description": "Alternate common local LLM Wiki folder."
+    },
+    {
+      "id": "srv-llmwiki",
+      "label": "Server LLM Wiki",
+      "path": "/srv/llmwiki",
+      "description": "Common server-side LLM Wiki folder."
+    }
+  ]
+}
