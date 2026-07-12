@@ -97,7 +97,7 @@ https://<machine>.<tailnet>.ts.net:9476/
 
 ## Artifact CLI
 
-Artifacts are recorded in `.gateway/artifacts.json`.
+Artifacts are recorded in `.gateway/artifacts.json`. Review queue items are recorded in `.gateway/review-queue.json`. The whole `.gateway/` directory is ignored by git and should stay local/private.
 
 ```bash
 npm run gateway -- register /path/under/allowlisted/root.md --title "Report title"
@@ -107,11 +107,63 @@ npm run gateway -- list
 
 Registry fields: `title`, `path`, `root_id`, `rel_path`, `kind`, `created_at`, `tags`, `source_project`, `source_task`, `source_agent`, `notes`.
 
+Review queue CLI:
+
+```bash
+npm run gateway -- review add --title "Read session report" --url "https://m5-jacobs-laptop.tailb2a35c.ts.net:9476/root/llmwiki/report.md" --source-app omnara --chat-id chat-123 --session-id session-456 --project artifact-gateway --source-agent fable
+npm run gateway -- review list
+npm run gateway -- review done <id>
+```
+
+Queue fields: `title`, `url`, `status`, `created_at`, `reviewed_at`, `source_app`, `chat_id`, `session_id`, `project`, `source_agent`, `source_url`, `notes`.
+
+## Review Queue API
+
+The review queue is a local inbox for agent outputs, reading items, and session links that should not disappear in chat scrollback.
+
+```bash
+curl -s -X POST "https://<machine>.<tailnet>.ts.net:9476/api/review" \
+  -H "content-type: application/json" \
+  -d '{
+    "title": "Review Omnara session summary",
+    "url": "https://omnara.example/session/abc",
+    "source_app": "omnara",
+    "chat_id": "chat-abc",
+    "session_id": "session-abc",
+    "project": "artifact-gateway",
+    "source_agent": "fable",
+    "source_url": "https://omnara.example/session/abc",
+    "notes": "Queued from phone after agent run."
+  }'
+```
+
+List and mark reviewed:
+
+```bash
+curl -s "http://127.0.0.1:9476/api/review?status=pending"
+curl -s -X POST "http://127.0.0.1:9476/api/review/<id>/reviewed" -H "accept: application/json"
+```
+
+Open `/review` for the compact inbox. It sorts pending items first, shows timestamps and source/chat/session fields, and inserts visual dividers across substantial time gaps or day boundaries.
+
+## Wiki Browsing
+
+Gateway now includes a small personal wiki browser slice:
+
+- Directory pages support sorting by name, modified date, file type, and size while keeping directories grouped first.
+- `/recent` shows recent files globally or filtered to one root.
+- `/search` searches filenames/paths and bounded Markdown/text content under allowlisted roots.
+- Markdown frontmatter `title:` is used as the page title when present.
+- Markdown headings get anchors and a generated table of contents.
+- Simple wiki links like `[[Page]]` and `[[Page|Label]]` are rewritten to same-root Markdown browse routes when a conservative matching `.md` file is found.
+
+Wiki-link resolution is intentionally conservative: it checks same-directory/root path candidates, then a bounded same-root Markdown basename search. It does not build a persistent index, resolve aliases, support backlinks, or detect ambiguous duplicate page names yet.
+
 ## Renderers
 
 Every file opened through `/root/:rootId/...` gets a browser detail page first. Raw browser-native file responses and forced downloads are explicit secondary actions.
 
-- Markdown renders through `markdown-it` with raw HTML disabled, linkify enabled, readable fenced code blocks, inline code, and a source toggle. Relative Markdown links are rewritten to gateway browse routes, and relative image sources are rewritten to gateway raw-file routes when they stay within the same allowlisted root.
+- Markdown renders through `markdown-it` with raw HTML disabled, linkify enabled, readable fenced code blocks, inline code, frontmatter title support, heading anchors, a table of contents, simple same-root wiki links, and a source toggle. Relative Markdown links are rewritten to gateway browse routes, and relative image sources are rewritten to gateway raw-file routes when they stay within the same allowlisted root.
 - HTML renders in a sandboxed iframe through an isolated route with a CSP sandbox.
 - Images render inline.
 - PDFs render through browser embed.
@@ -120,7 +172,7 @@ Every file opened through `/root/:rootId/...` gets a browser detail page first. 
 - `/raw/...` returns the browser-native raw response without forcing attachment.
 - `/download/...` sets `Content-Disposition: attachment` so downloading is deliberate.
 
-Current wiki-browser limitation: Markdown backlinks, search, heading anchors, graph navigation, and frontmatter-aware rendering are not implemented. This is a safe folder browser with useful previews, not a full wiki engine.
+Current wiki-browser limitation: backlinks, graph navigation, saved search, tag pages, alias resolution, embeds/transclusion, block references, daily-note navigation, durable indexing, and richer Wikihub publishing flows are not implemented. This is a safe folder browser with useful wiki affordances, not a full Obsidian clone.
 
 ## Dependencies
 
@@ -131,7 +183,7 @@ Current wiki-browser limitation: Markdown backlinks, search, heading anchors, gr
 - Read-only access to configured roots.
 - Path traversal is rejected after realpath resolution.
 - Files outside allowlisted roots cannot be browsed, previewed, downloaded, or registered.
-- The app writes only to `.gateway/artifacts.json`.
+- The app writes only to `.gateway/artifacts.json` and `.gateway/review-queue.json`.
 - Local-only by default. Tailscale Serve is private tailnet transport; public internet publishing is a separate hardening project.
 - Anyone who can access the Tailscale Serve URL can read files under the configured roots. Keep roots narrow and use tailnet/device access controls appropriate for the machine.
 

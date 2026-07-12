@@ -9,7 +9,9 @@ const ROOT = process.cwd();
 const DEFAULT_CONFIG_PATH = path.join(ROOT, "gateway.config.json");
 const REGISTRY_DIR = path.join(ROOT, ".gateway");
 const REGISTRY_PATH = path.join(REGISTRY_DIR, "artifacts.json");
+const REVIEW_QUEUE_PATH = path.join(REGISTRY_DIR, "review-queue.json");
 const PUBLIC_DIR = path.join(ROOT, "public");
+const WALK_LIMIT = 1200;
 
 function esc(s) {
   return String(s).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&#39;");
@@ -76,6 +78,21 @@ function registry() {
 function writeRegistry(items) {
   fs.mkdirSync(REGISTRY_DIR, { recursive: true, mode: 0o700 });
   fs.writeFileSync(REGISTRY_PATH, `${JSON.stringify(items, null, 2)}\n`, { mode: 0o600 });
+}
+
+function readJsonFile(file, fallback) {
+  fs.mkdirSync(REGISTRY_DIR, { recursive: true, mode: 0o700 });
+  if (!fs.existsSync(file)) fs.writeFileSync(file, `${JSON.stringify(fallback, null, 2)}\n`, { mode: 0o600 });
+  return JSON.parse(fs.readFileSync(file, "utf8") || JSON.stringify(fallback));
+}
+
+function reviewQueue() {
+  return readJsonFile(REVIEW_QUEUE_PATH, []);
+}
+
+function writeReviewQueue(items) {
+  fs.mkdirSync(REGISTRY_DIR, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(REVIEW_QUEUE_PATH, `${JSON.stringify(items, null, 2)}\n`, { mode: 0o600 });
 }
 
 function rootById(id) {
@@ -203,8 +220,44 @@ md.renderer.rules.image = (tokens, idx, options, env, self) => {
   return defaultImage(tokens, idx, options, env, self);
 };
 
+const defaultHeadingOpen = md.renderer.rules.heading_open || ((tokens, idx, options, env, self) => self.renderToken(tokens, idx, options));
+md.renderer.rules.heading_open = (tokens, idx, options, env, self) => {
+  const inline = tokens[idx + 1];
+  if (inline?.type === "inline") tokens[idx].attrSet("id", slugify(inline.content));
+  return defaultHeadingOpen(tokens, idx, options, env, self);
+};
+
 function markdown(src, rootId, rel) {
-  return md.render(src, { rootId, rel });
+  return md.render(rewriteWikiLinks(src, rootId, rel), { rootId, rel });
+}
+
+function slugify(value) {
+  return String(value || "").trim().toLowerCase().replace(/[^\w\s-]/g, "").replace(/\s+/g, "-").slice(0, 80) || "section";
+}
+
+function frontmatter(src) {
+  const match = String(src).match(/^---\n([\s\S]*?)\n---\n?/);
+  if (!match) return { body: src, data: {} };
+  const data = {};
+  for (const line of match[1].split(/\r?\n/)) {
+    const pair = line.match(/^([A-Za-z0-9_-]+):\s*(.+?)\s*$/);
+    if (pair) data[pair[1].toLowerCase()] = pair[2].replace(/^["']|["']$/g, "");
+  }
+  return { body: src.slice(match[0].length), data };
+}
+
+function headings(src) {
+  return String(src).split(/\r?\n/).flatMap((line) => {
+    const match = line.match(/^(#{1,6})\s+(.+?)\s*#*\s*$/);
+    if (!match) return [];
+    const title = match[2].replace(/\[([^\]]+)\]\([^)]+\)/g, "$1").replace(/[*_`]/g, "");
+    return [{ level: match[1].length, title, id: slugify(title) }];
+  }).slice(0, 40);
+}
+
+function tocMarkup(items) {
+  if (!items.length) return "";
+  return `<nav class="toc"><b>Contents</b>${items.map((h) => `<a style="--depth:${h.level - 1}" href="#${esc(h.id)}">${esc(h.title)}</a>`).join("")}</nav>`;
 }
 
 function readPreview(file, max = 512 * 1024) {
@@ -282,6 +335,163 @@ function fallbackPreview(file, st, k, type, rel) {
   return `${meta}<p class="muted">No dedicated renderer matched this file, and its first bytes look binary. Showing a hex/ascii preview so the file can still be inspected in the browser.</p><pre class="hex">${esc(hexPreview(sample.buffer))}</pre>`;
 }
 
+function walkRoot(root, opts = {}) {
+  const limit = opts.limit || WALK_LIMIT;
+  const results = [];
+  const stack = [root.realPath];
+  while (stack.length && results.length < limit) {
+    const dir = stack.pop();
+    let entries = [];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (entry.name === ".git" || entry.name === "node_modules" || entry.name.startsWith(".DS_Store")) continue;
+      const abs = path.join(dir, entry.name);
+      let st;
+      try {
+        st = fs.statSync(abs);
+      } catch {
+        continue;
+      }
+      const rel = path.relative(root.realPath, abs);
+      if (entry.isDirectory()) stack.push(abs);
+      if (opts.filesOnly && !st.isFile()) continue;
+      results.push({ root, abs, rel, name: entry.name, isDirectory: st.isDirectory(), kind: st.isDirectory() ? "directory" : kind(abs), size: st.size, mtimeMs: st.mtimeMs, mtime: st.mtime });
+      if (results.length >= limit) break;
+    }
+  }
+  return results;
+}
+
+function recentFiles(rootId = "") {
+  const roots = config.roots.filter((root) => root.exists && (!rootId || root.id === rootId));
+  return roots.flatMap((root) => walkRoot(root, { filesOnly: true, limit: WALK_LIMIT }))
+    .sort((a, b) => b.mtimeMs - a.mtimeMs)
+    .slice(0, 100);
+}
+
+function searchFiles(query, rootId = "") {
+  const q = String(query || "").trim().toLowerCase();
+  if (!q) return [];
+  const roots = config.roots.filter((root) => root.exists && (!rootId || root.id === rootId));
+  const matches = [];
+  for (const root of roots) {
+    for (const item of walkRoot(root, { filesOnly: true, limit: WALK_LIMIT })) {
+      const pathMatch = item.rel.toLowerCase().includes(q);
+      let contentMatch = false;
+      if (!pathMatch && ["markdown", "text"].includes(item.kind) && item.size <= 512 * 1024) {
+        try {
+          contentMatch = readPreview(item.abs, 512 * 1024).text.toLowerCase().includes(q);
+        } catch {
+          contentMatch = false;
+        }
+      }
+      if (pathMatch || contentMatch) matches.push({ ...item, match: pathMatch ? "path" : "content" });
+      if (matches.length >= 100) return matches;
+    }
+  }
+  return matches;
+}
+
+function resolveWikiLink(rootId, currentRel, target) {
+  const root = rootById(rootId);
+  if (!root?.exists) return "";
+  const raw = String(target || "").trim();
+  if (!raw || raw.includes("\0") || raw.startsWith("#")) return "";
+  const normalizedTarget = raw.replace(/\\/g, "/").replace(/\.md$/i, "");
+  const base = currentRel ? path.posix.dirname(currentRel.split(path.sep).join("/")) : "";
+  const attempts = [];
+  if (normalizedTarget.includes("/")) {
+    attempts.push(normalizedTarget, `${normalizedTarget}.md`, path.posix.join(base, normalizedTarget), path.posix.join(base, `${normalizedTarget}.md`));
+  } else {
+    attempts.push(path.posix.join(base, normalizedTarget), path.posix.join(base, `${normalizedTarget}.md`), normalizedTarget, `${normalizedTarget}.md`);
+  }
+  for (const attempt of attempts) {
+    const clean = path.posix.normalize(attempt);
+    if (clean.startsWith("../")) continue;
+    try {
+      const found = resolveSafe(rootId, clean);
+      if (fs.statSync(found.abs).isFile()) return found.rel;
+    } catch {
+      // Keep trying conservative candidates.
+    }
+  }
+  const wanted = `${normalizedTarget.toLowerCase()}.md`;
+  const found = walkRoot(root, { filesOnly: true, limit: WALK_LIMIT }).find((item) => item.kind === "markdown" && path.basename(item.rel).toLowerCase() === wanted);
+  return found?.rel || "";
+}
+
+function rewriteWikiLinks(src, rootId, rel) {
+  return String(src).replace(/\[\[([^\]\n]+)\]\]/g, (whole, inner) => {
+    const [target, label] = String(inner).split("|");
+    const resolved = resolveWikiLink(rootId, rel, target);
+    if (!resolved) return esc(label || target);
+    return `[${label || target}](${fileUrl("root", rootId, resolved)})`;
+  });
+}
+
+function directoryEntries(r, sort, order) {
+  const selectedSort = ["name", "date", "type", "size"].includes(sort) ? sort : "name";
+  const selectedOrder = order === "desc" ? "desc" : "asc";
+  const direction = selectedOrder === "desc" ? -1 : 1;
+  return fs.readdirSync(r.abs, { withFileTypes: true })
+    .filter((e) => !e.name.startsWith(".git"))
+    .map((e) => {
+      const child = r.rel ? `${r.rel}/${e.name}` : e.name;
+      const abs = path.join(r.abs, e.name);
+      const st = fs.statSync(abs);
+      const isDirectory = e.isDirectory();
+      return { child, name: e.name, isDirectory, kind: isDirectory ? "directory" : kind(abs), size: st.size, mtime: st.mtime, mtimeMs: st.mtimeMs };
+    })
+    .sort((a, b) => {
+      const dirFirst = Number(b.isDirectory) - Number(a.isDirectory);
+      if (dirFirst) return dirFirst;
+      let result = 0;
+      if (selectedSort === "date") result = a.mtimeMs - b.mtimeMs;
+      else if (selectedSort === "type") result = a.kind.localeCompare(b.kind) || a.name.localeCompare(b.name);
+      else if (selectedSort === "size") result = a.size - b.size;
+      else result = a.name.localeCompare(b.name);
+      return result * direction;
+    })
+    .slice(0, 500);
+}
+
+function addReviewItem(data = {}) {
+  const now = new Date().toISOString();
+  const item = {
+    id: data.id || `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+    title: String(data.title || data.url || data.source_url || "Untitled review item"),
+    url: String(data.url || data.source_url || ""),
+    status: data.status === "reviewed" ? "reviewed" : "pending",
+    created_at: data.created_at || now,
+    reviewed_at: data.status === "reviewed" ? data.reviewed_at || now : data.reviewed_at || "",
+    source_app: String(data.source_app || data.sourceApp || ""),
+    chat_id: String(data.chat_id || data.chatId || ""),
+    session_id: String(data.session_id || data.sessionId || ""),
+    project: String(data.project || ""),
+    source_agent: String(data.source_agent || data.sourceAgent || ""),
+    source_url: String(data.source_url || data.sourceUrl || data.url || ""),
+    notes: String(data.notes || "")
+  };
+  const items = reviewQueue();
+  items.unshift(item);
+  writeReviewQueue(items);
+  return item;
+}
+
+function markReviewItemReviewed(id) {
+  const items = reviewQueue();
+  const item = items.find((candidate) => candidate.id === id);
+  if (!item) throw Object.assign(new Error("Review item not found"), { status: 404 });
+  item.status = "reviewed";
+  item.reviewed_at = new Date().toISOString();
+  writeReviewQueue(items);
+  return item;
+}
+
 function registerArtifact(absPath, opts = {}) {
   const match = findRootFor(absPath);
   if (!match) throw new Error(`Path is not under an allowlisted root: ${absPath}`);
@@ -305,7 +515,7 @@ function registerArtifact(absPath, opts = {}) {
   return item;
 }
 
-export { registry, registerArtifact, kind };
+export { registry, registerArtifact, kind, reviewQueue, addReviewItem, markReviewItemReviewed, recentFiles, searchFiles };
 
 function send(res, status, body, type = "text/html; charset=utf-8", headers = {}) {
   res.writeHead(status, { "Content-Type": type, "X-Content-Type-Options": "nosniff", ...headers });
@@ -319,12 +529,52 @@ function tailscaleNote() {
 function shell(req, title, body, active = "") {
   const local = `http://${req.headers.host || `127.0.0.1:${config.port}`}`;
   return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(title)} · Artifact Gateway</title><link rel="stylesheet" href="/public/styles.css"></head><body>
-  <header><a class="brand" href="/">Artifact Gateway <small>v${esc(config.version)}</small></a><nav><a class="${active === "/" ? "on" : ""}" href="/">Roots</a><a class="${active === "/artifacts" ? "on" : ""}" href="/artifacts">Artifacts</a><a href="/help">Help</a></nav></header>
+  <header><a class="brand" href="/">Artifact Gateway <small>v${esc(config.version)}</small></a><nav><a class="${active === "/" ? "on" : ""}" href="/">Roots</a><a class="${active === "/recent" ? "on" : ""}" href="/recent">Recent</a><a class="${active === "/search" ? "on" : ""}" href="/search">Search</a><a class="${active === "/review" ? "on" : ""}" href="/review">Review</a><a class="${active === "/artifacts" ? "on" : ""}" href="/artifacts">Artifacts</a><a href="/help">Help</a></nav></header>
   <main><div class="status"><span>Private local mode</span><span>Local: <code>${esc(local)}</code></span><span>Tailscale: <code>${esc(tailscaleNote())}</code></span></div>${body}</main></body></html>`;
 }
 
 function artifactRow(a) {
   return `<a class="row" href="${fileUrl("root", a.root_id, a.rel_path)}"><b>${esc(a.title || a.rel_path)}</b><span>${esc(a.kind)} · ${esc(a.source_task || a.root_id || "")}</span></a>`;
+}
+
+function fileRow(item, suffix = "") {
+  return `<a class="row" href="${fileUrl("root", item.root.id, item.rel)}"><b>${esc(item.name || path.basename(item.rel))}</b><span>${esc(item.root.label || item.root.id)} · ${esc(item.rel)} · ${esc(item.kind)} · ${new Date(item.mtimeMs).toLocaleString()}${suffix}</span></a>`;
+}
+
+function rootOptions(selected = "") {
+  return `<option value="">All roots</option>${config.roots.filter((root) => root.exists).map((root) => `<option value="${esc(root.id)}" ${selected === root.id ? "selected" : ""}>${esc(root.label || root.id)}</option>`).join("")}`;
+}
+
+function sortControls(url, sort, order) {
+  return `<form class="toolbar" method="get" action="${esc(url.pathname)}">
+    ${Array.from(url.searchParams.entries()).filter(([key]) => !["sort", "order"].includes(key)).map(([key, value]) => `<input type="hidden" name="${esc(key)}" value="${esc(value)}">`).join("")}
+    <label>Sort <select name="sort"><option value="name" ${sort === "name" ? "selected" : ""}>Name</option><option value="date" ${sort === "date" ? "selected" : ""}>Date</option><option value="type" ${sort === "type" ? "selected" : ""}>Type</option><option value="size" ${sort === "size" ? "selected" : ""}>Size</option></select></label>
+    <label>Order <select name="order"><option value="asc" ${order !== "desc" ? "selected" : ""}>Asc</option><option value="desc" ${order === "desc" ? "selected" : ""}>Desc</option></select></label>
+    <button>Apply</button>
+  </form>`;
+}
+
+function reviewRows(items) {
+  let previous;
+  return items.map((item) => {
+    const created = new Date(item.created_at);
+    const gap = previous && (previous - created > 30 * 60 * 1000 || previous.toDateString() !== created.toDateString())
+      ? `<div class="divider">${esc(created.toDateString())}</div>`
+      : "";
+    previous = created;
+    const meta = [
+      item.status,
+      item.source_app && `app:${item.source_app}`,
+      item.chat_id && `chat:${item.chat_id}`,
+      item.session_id && `session:${item.session_id}`,
+      item.project && `project:${item.project}`,
+      item.source_agent && `agent:${item.source_agent}`
+    ].filter(Boolean).join(" · ");
+    const href = item.url || item.source_url;
+    const title = href ? `<a href="${esc(href)}">${esc(item.title)}</a>` : esc(item.title);
+    const done = item.status === "pending" ? `<form method="post" action="/api/review/${encodeURIComponent(item.id)}/reviewed"><button>Reviewed</button></form>` : `<span class="badge">reviewed</span>`;
+    return `${gap}<article class="queue-item"><div><b>${title}</b><span>${esc(created.toLocaleString())}</span><span>${esc(meta)}</span>${item.notes ? `<p>${esc(item.notes)}</p>` : ""}</div>${done}</article>`;
+  }).join("") || `<p class="empty">No review items match this filter.</p>`;
 }
 
 async function body(req) {
@@ -341,6 +591,27 @@ async function handler(req, res) {
     const parts = decodeURIComponent(url.pathname).split("/").filter(Boolean);
     if (req.method === "GET" && url.pathname === "/api/health") return send(res, 200, JSON.stringify({ ok: true, version: config.version }), "application/json; charset=utf-8");
     if (req.method === "GET" && url.pathname === "/api/roots") return send(res, 200, JSON.stringify(config.roots, null, 2), "application/json; charset=utf-8");
+    if (req.method === "GET" && url.pathname === "/api/recent") return send(res, 200, JSON.stringify(recentFiles(url.searchParams.get("root") || ""), null, 2), "application/json; charset=utf-8");
+    if (req.method === "GET" && url.pathname === "/api/search") return send(res, 200, JSON.stringify(searchFiles(url.searchParams.get("q") || "", url.searchParams.get("root") || ""), null, 2), "application/json; charset=utf-8");
+    if (req.method === "GET" && url.pathname === "/api/review") {
+      const status = url.searchParams.get("status") || "";
+      const source = url.searchParams.get("source_app") || "";
+      const items = reviewQueue()
+        .filter((item) => !status || item.status === status)
+        .filter((item) => !source || item.source_app === source)
+        .sort((a, b) => (a.status === b.status ? Date.parse(b.created_at) - Date.parse(a.created_at) : a.status === "pending" ? -1 : 1));
+      return send(res, 200, JSON.stringify(items, null, 2), "application/json; charset=utf-8");
+    }
+    if (req.method === "POST" && url.pathname === "/api/review") {
+      const item = addReviewItem(await body(req));
+      return send(res, 201, JSON.stringify(item, null, 2), "application/json; charset=utf-8");
+    }
+    if (req.method === "POST" && parts[0] === "api" && parts[1] === "review" && parts[3] === "reviewed") {
+      const item = markReviewItemReviewed(parts[2]);
+      if ((req.headers.accept || "").includes("json")) return send(res, 200, JSON.stringify(item, null, 2), "application/json; charset=utf-8");
+      res.writeHead(303, { Location: "/review" });
+      return res.end();
+    }
     if (req.method === "GET" && parts[0] === "public") {
       const asset = path.resolve(PUBLIC_DIR, parts.slice(1).join("/"));
       if (!asset.startsWith(PUBLIC_DIR) || !fs.existsSync(asset)) return send(res, 404, "Not found", "text/plain");
@@ -365,6 +636,32 @@ async function handler(req, res) {
       const recent = registry().slice(0, 8).map(artifactRow).join("") || `<p class="empty">No registered artifacts yet.</p>`;
       return send(res, 200, shell(req, "Roots", `<section class="hero"><h1>Browse allowlisted personal files and agent artifacts.</h1><div><b>Quick register</b><code>npm run gateway -- register &lt;path&gt; --title "..."</code></div></section><section class="grid"><div><h2>Roots</h2>${roots}</div><div><h2>Recent Artifacts</h2>${recent}</div></section>`, "/"));
     }
+    if (req.method === "GET" && url.pathname === "/recent") {
+      const rootId = url.searchParams.get("root") || "";
+      const rows = recentFiles(rootId).map((item) => fileRow(item)).join("") || `<p class="empty">No files found.</p>`;
+      const form = `<form class="toolbar" method="get" action="/recent"><label>Root <select name="root">${rootOptions(rootId)}</select></label><button>Filter</button></form>`;
+      return send(res, 200, shell(req, "Recent Files", `<section class="panel"><h1>Recent Files</h1>${form}${rows}</section>`, "/recent"));
+    }
+    if (req.method === "GET" && url.pathname === "/search") {
+      const q = url.searchParams.get("q") || "";
+      const rootId = url.searchParams.get("root") || "";
+      const results = q ? searchFiles(q, rootId) : [];
+      const rows = results.map((item) => fileRow(item, ` · ${item.match}`)).join("") || `<p class="empty">${q ? "No matches found." : "Search filenames, paths, and bounded Markdown/text contents."}</p>`;
+      const form = `<form class="toolbar" method="get" action="/search"><input name="q" value="${esc(q)}" placeholder="Search files"><select name="root">${rootOptions(rootId)}</select><button>Search</button></form>`;
+      return send(res, 200, shell(req, "Search", `<section class="panel"><h1>Search</h1>${form}${rows}</section>`, "/search"));
+    }
+    if (req.method === "GET" && url.pathname === "/review") {
+      const status = url.searchParams.get("status") || "pending";
+      const source = url.searchParams.get("source_app") || "";
+      const all = reviewQueue();
+      const sources = [...new Set(all.map((item) => item.source_app).filter(Boolean))].sort();
+      const items = all
+        .filter((item) => status === "all" || item.status === status)
+        .filter((item) => !source || item.source_app === source)
+        .sort((a, b) => (a.status === b.status ? Date.parse(b.created_at) - Date.parse(a.created_at) : a.status === "pending" ? -1 : 1));
+      const form = `<form class="toolbar" method="get" action="/review"><select name="status"><option value="pending" ${status === "pending" ? "selected" : ""}>Pending</option><option value="reviewed" ${status === "reviewed" ? "selected" : ""}>Reviewed</option><option value="all" ${status === "all" ? "selected" : ""}>All</option></select><select name="source_app"><option value="">All sources</option>${sources.map((name) => `<option value="${esc(name)}" ${source === name ? "selected" : ""}>${esc(name)}</option>`).join("")}</select><button>Filter</button></form>`;
+      return send(res, 200, shell(req, "Review Queue", `<section class="panel"><h1>Review Queue</h1>${form}${reviewRows(items)}</section>`, "/review"));
+    }
     if (req.method === "GET" && url.pathname === "/artifacts") {
       const rows = registry().map(artifactRow).join("") || `<p class="empty">No registered artifacts yet.</p>`;
       return send(res, 200, shell(req, "Artifacts", `<section class="panel"><h1>Registered Artifacts</h1>${rows}</section>`, "/artifacts"));
@@ -387,12 +684,17 @@ async function handler(req, res) {
         return fs.createReadStream(r.abs).pipe(res);
       }
       if (st.isDirectory()) {
-        const parent = r.rel ? `<a class="row" href="${fileUrl("root", rootId, path.dirname(r.rel) === "." ? "" : path.dirname(r.rel))}"><b>..</b><span>Parent</span></a>` : "";
-        const rows = fs.readdirSync(r.abs, { withFileTypes: true }).filter((e) => !e.name.startsWith(".git")).sort((a, b) => Number(b.isDirectory()) - Number(a.isDirectory()) || a.name.localeCompare(b.name)).slice(0, 500).map((e) => {
-          const child = r.rel ? `${r.rel}/${e.name}` : e.name;
-          return `<a class="row" href="${fileUrl("root", rootId, child)}"><b>${esc(e.name)}</b><span>${e.isDirectory() ? "directory" : kind(e.name)}</span></a>`;
+        const sort = url.searchParams.get("sort") || "name";
+        const order = url.searchParams.get("order") || "asc";
+        const currentParams = url.search;
+        const parentPath = path.dirname(r.rel) === "." ? "" : path.dirname(r.rel);
+        const parent = r.rel ? `<a class="row" href="${fileUrl("root", rootId, parentPath)}${esc(currentParams)}"><b>..</b><span>Parent</span></a>` : "";
+        const rows = directoryEntries(r, sort, order).map((e) => {
+          const href = `${fileUrl("root", rootId, e.child)}${currentParams}`;
+          return `<a class="row" href="${href}"><b>${esc(e.name)}</b><span>${esc(e.kind)} · ${e.size.toLocaleString()} bytes · ${esc(e.mtime.toLocaleString())}</span></a>`;
         }).join("");
-        return send(res, 200, shell(req, r.root.label, `<section class="panel"><p class="crumb">/${esc(rootId)}/${esc(r.rel)}</p><h1>${esc(r.rel || r.root.label)}</h1>${parent}${rows || `<p class="empty">Empty.</p>`}</section>`));
+        const rootActions = `<div class="actions"><a href="/recent?root=${encodeURIComponent(rootId)}">Recent in root</a><a href="/search?root=${encodeURIComponent(rootId)}">Search in root</a></div>`;
+        return send(res, 200, shell(req, r.root.label, `<section class="panel"><p class="crumb">/${esc(rootId)}/${esc(r.rel)}</p><h1>${esc(r.rel || r.root.label)}</h1>${rootActions}${sortControls(url, sort, order)}${parent}${rows || `<p class="empty">Empty.</p>`}</section>`));
       }
       const k = kind(r.abs);
       const type = contentType(r.abs);
@@ -401,7 +703,10 @@ async function handler(req, res) {
       let preview = fallbackPreview(r.abs, st, k, type, r.rel);
       if (k === "markdown") {
         const p = readPreview(r.abs);
-        preview = `<article class="markdown">${markdown(p.text, rootId, r.rel)}</article><details><summary>Source</summary><pre>${esc(p.text)}</pre></details>`;
+        const fm = frontmatter(p.text);
+        const pageTitle = fm.data.title || path.basename(r.abs);
+        preview = `${tocMarkup(headings(fm.body))}<article class="markdown">${markdown(fm.body, rootId, r.rel)}</article><details><summary>Source</summary><pre>${esc(p.text)}</pre></details>`;
+        return send(res, 200, shell(req, pageTitle, `<section class="panel"><p class="crumb">/${esc(rootId)}/${esc(r.rel)}</p><h1>${esc(pageTitle)}</h1><p>${esc(k)} · ${esc(type)} · ${st.size.toLocaleString()} bytes</p><div class="actions"><a href="${raw}">Raw</a><a href="${download}">Download</a><form method="post" action="/api/register"><input type="hidden" name="path" value="${esc(r.abs)}"><input type="hidden" name="title" value="${esc(pageTitle)}"><button>Register</button></form></div>${preview}</section>`));
       } else if (k === "html") preview = `<iframe sandbox src="${fileUrl("isolated", rootId, r.rel)}"></iframe>`;
       else if (k === "image") preview = `<img class="preview" src="${raw}" alt="">`;
       else if (k === "pdf") preview = `<embed src="${raw}" type="application/pdf">`;
