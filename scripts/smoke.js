@@ -2,14 +2,15 @@ import http from "node:http";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 
 const port = Number(process.env.SMOKE_PORT || 9786);
+const setupPort = port + 1;
 let activeServer;
 
-function get(path) {
+function get(path, targetPort = port) {
   return new Promise((resolve, reject) => {
-    const req = http.get({ host: "127.0.0.1", port, path }, (res) => {
+    const req = http.get({ host: "127.0.0.1", port: targetPort, path }, (res) => {
       const chunks = [];
       res.on("data", (chunk) => chunks.push(chunk));
       res.on("end", () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks).toString("utf8") }));
@@ -35,6 +36,20 @@ function routeRel(rootPath, filePath) {
   return path.relative(rootPath, filePath).split(path.sep).map(encodeURIComponent).join("/");
 }
 
+async function waitFor(path, targetPort) {
+  const deadline = Date.now() + 5000;
+  let lastErr;
+  while (Date.now() < deadline) {
+    try {
+      return await get(path, targetPort);
+    } catch (err) {
+      lastErr = err;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+  }
+  throw lastErr || new Error(`Timed out waiting for ${path}`);
+}
+
 async function main() {
   const smokeHome = fs.mkdtempSync(path.join(os.tmpdir(), "artifact-gateway-home-"));
   const wikiRoot = path.join(smokeHome, "llmwiki");
@@ -56,9 +71,36 @@ async function main() {
     ]
   }, null, 2)}\n`);
 
-  const missingConfig = spawnSync(process.execPath, ["-e", "import('./server.js').catch((err) => { console.error(err.message); process.exit(1); })"], {
+  const setupImport = spawnSync(process.execPath, ["-e", "import('./server.js').then((m) => { console.log(JSON.stringify({ setupRequired: m.config.setupRequired, roots: m.config.roots.length })); })"], {
     cwd: process.cwd(),
     env: { ...process.env, GATEWAY_CONFIG: path.join(smokeHome, "missing.json") },
+    encoding: "utf8"
+  });
+  const setupServer = spawn(process.execPath, ["server.js"], {
+    cwd: process.cwd(),
+    env: { ...process.env, GATEWAY_CONFIG: path.join(smokeHome, "missing.json"), PORT: String(setupPort) },
+    stdio: ["ignore", "pipe", "pipe"]
+  });
+  let setupHome;
+  let setupBlocked;
+  let setupApiBlocked;
+  try {
+    setupHome = await waitFor("/setup", setupPort);
+    setupBlocked = await get("/root/llmwiki", setupPort);
+    setupApiBlocked = await get("/api/review", setupPort);
+  } finally {
+    setupServer.kill();
+  }
+  const initHome = fs.mkdtempSync(path.join(os.tmpdir(), "artifact-gateway-init-"));
+  const initConfigPath = path.join(initHome, "gateway.config.json");
+  const initResult = spawnSync(process.execPath, [path.join(process.cwd(), "cli.js"), "init", "--root", "~/llmwiki", "--label", "LLM Wiki"], {
+    cwd: initHome,
+    env: { ...process.env, HOME: initHome, PORT: String(port) },
+    encoding: "utf8"
+  });
+  const broadRoot = spawnSync(process.execPath, [path.join(process.cwd(), "cli.js"), "init", "--root", "~", "--label", "Home"], {
+    cwd: fs.mkdtempSync(path.join(os.tmpdir(), "artifact-gateway-broad-")),
+    env: { ...process.env, HOME: initHome, PORT: String(port) },
     encoding: "utf8"
   });
 
@@ -136,7 +178,12 @@ async function main() {
   const reviewedList = await get("/api/review?status=reviewed");
 
   const checks = [
-    ["missing config fails clearly", missingConfig.status !== 0 && missingConfig.stderr.includes("Missing config file")],
+    ["missing config imports setup mode", setupImport.status === 0 && JSON.parse(setupImport.stdout).setupRequired === true],
+    ["setup route explains init", setupHome.status === 200 && setupHome.body.includes("Setup mode does not expose files") && setupHome.body.includes("npm run gateway -- init --root ~/llmwiki")],
+    ["setup mode blocks file routes", setupBlocked.status === 404 && setupBlocked.body.includes("Setup required")],
+    ["setup mode blocks app APIs", setupApiBlocked.status === 503 && JSON.parse(setupApiBlocked.body).setupRequired === true],
+    ["cli init writes narrow config", initResult.status === 0 && fs.existsSync(initConfigPath) && JSON.parse(fs.readFileSync(initConfigPath, "utf8")).roots[0].path === "~/llmwiki"],
+    ["cli init refuses broad root", broadRoot.status !== 0 && broadRoot.stderr.includes("Refusing to configure a broad root")],
     ["GATEWAY_CONFIG loaded", config.configPath === configPath],
     ["tilde root expanded", root.exists && root.realPath === fs.realpathSync(wikiRoot)],
     ["health", health.status === 200 && JSON.parse(health.body).version === config.version],
@@ -172,6 +219,7 @@ async function main() {
   }
 
   fs.rmSync(tempDir, { recursive: true, force: true });
+  fs.rmSync(initHome, { recursive: true, force: true });
   fs.rmSync(smokeHome, { recursive: true, force: true });
 }
 

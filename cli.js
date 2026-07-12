@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import path from "node:path";
 import { addReviewItem, config, markReviewItemReviewed, registerArtifact, registry, reviewQueue } from "./server.js";
 
 const [cmd, subcmd, ...rest] = process.argv.slice(2);
@@ -8,10 +10,64 @@ function opt(name) {
   return i === -1 ? "" : args[i + 1] || "";
 }
 
+function expandHome(value) {
+  const input = String(value || "");
+  if (input === "~") return process.env.HOME || input;
+  if (input.startsWith("~/")) return path.join(process.env.HOME || "", input.slice(2));
+  return input;
+}
+
+function slug(value) {
+  return String(value || "")
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 48) || "root";
+}
+
+function isBroadRoot(rootPath) {
+  const resolved = path.resolve(expandHome(rootPath));
+  const home = process.env.HOME ? path.resolve(process.env.HOME) : "";
+  return resolved === "/" || (home && resolved === home);
+}
+
+function initConfig() {
+  const rootPath = opt("root");
+  const label = opt("label") || path.basename(expandHome(rootPath || "")) || "LLM Wiki";
+  const configPath = process.env.GATEWAY_CONFIG ? path.resolve(expandHome(process.env.GATEWAY_CONFIG)) : path.join(process.cwd(), "gateway.config.json");
+  const force = args.includes("--force");
+  if (!rootPath) throw new Error('Missing required --root, for example: npm run gateway -- init --root ~/llmwiki --label "LLM Wiki"');
+  if (isBroadRoot(rootPath)) throw new Error("Refusing to configure a broad root. Use a narrow folder like ~/llmwiki, not ~ or /.");
+  if (fs.existsSync(configPath) && !force) throw new Error(`Config already exists: ${configPath}\nRe-run with --force to replace it.`);
+  const rootId = slug(opt("id") || label || path.basename(rootPath));
+  const configured = {
+    version: config.version,
+    port: config.port,
+    privacyMode: "local-private",
+    roots: [
+      {
+        id: rootId,
+        label,
+        path: rootPath,
+        description: `${label} files and generated artifacts.`
+      }
+    ]
+  };
+  fs.writeFileSync(configPath, `${JSON.stringify(configured, null, 2)}\n`, { mode: 0o600 });
+  const exists = fs.existsSync(path.resolve(expandHome(rootPath)));
+  console.log(`Wrote ${configPath}`);
+  console.log(`Root: ${rootPath}${exists ? "" : " (folder does not exist yet)"}`);
+  console.log("Next:");
+  console.log("  npm start");
+  console.log(`  tailscale serve --bg --https=${config.port} http://127.0.0.1:${config.port}`);
+}
+
 function usage(code = 0) {
   console.log(`Artifact Gateway v${config.version}
 
 Usage:
+  npm run gateway -- init --root ~/llmwiki --label "LLM Wiki" [--id llmwiki]
   npm run gateway -- register <path> --title "Title" [--tags a,b] [--source-task id]
   npm run gateway -- list
   npm run gateway -- review add --title "Read this" --url https://... --source-app omnara --chat-id ...
@@ -22,7 +78,9 @@ Usage:
 
 try {
   if (!cmd || cmd === "help" || cmd === "--help") usage();
-  if (cmd === "list") {
+  if (cmd === "init") {
+    initConfig();
+  } else if (cmd === "list") {
     console.log(JSON.stringify(registry(), null, 2));
   } else if (cmd === "review" && subcmd === "list") {
     console.log(JSON.stringify(reviewQueue(), null, 2));
