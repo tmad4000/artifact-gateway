@@ -18,6 +18,19 @@ function get(path) {
   });
 }
 
+function post(path, data = {}) {
+  return new Promise((resolve, reject) => {
+    const body = JSON.stringify(data);
+    const req = http.request({ host: "127.0.0.1", port, path, method: "POST", headers: { "content-type": "application/json", "accept": "application/json", "content-length": Buffer.byteLength(body) } }, (res) => {
+      const chunks = [];
+      res.on("data", (chunk) => chunks.push(chunk));
+      res.on("end", () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks).toString("utf8") }));
+    });
+    req.on("error", reject);
+    req.end(body);
+  });
+}
+
 function routeRel(rootPath, filePath) {
   return path.relative(rootPath, filePath).split(path.sep).map(encodeURIComponent).join("/");
 }
@@ -59,9 +72,14 @@ async function main() {
   const tempDir = fs.mkdtempSync(path.join(root.realPath, "gateway-smoke-"));
   const tempFile = path.join(tempDir, "fenced-code.md");
   fs.writeFileSync(tempFile, [
+    "---",
+    "title: Captain Smoke Report",
+    "---",
     "# Smoke Report",
     "",
     "This has `inline code` and a fenced block.",
+    "",
+    "[[Linked|Wiki label]]",
     "",
     "[Relative note](../notes/linked.md)",
     "",
@@ -76,6 +94,12 @@ async function main() {
   const tempRel = path.relative(root.realPath, tempFile).split(path.sep).map(encodeURIComponent).join("/");
   const textFile = path.join(tempDir, "captain.txt");
   fs.writeFileSync(textFile, "Plain text should render inline for the captain.\n");
+  const alphaFile = path.join(tempDir, "alpha.md");
+  const zuluFile = path.join(tempDir, "zulu.md");
+  fs.writeFileSync(alphaFile, "# Alpha\nold file\n");
+  fs.writeFileSync(zuluFile, "# Zulu\nnew file with SearchNeedle\n");
+  fs.utimesSync(alphaFile, new Date("2024-01-01T00:00:00Z"), new Date("2024-01-01T00:00:00Z"));
+  fs.utimesSync(zuluFile, new Date("2025-01-01T00:00:00Z"), new Date("2025-01-01T00:00:00Z"));
   const noExtFile = path.join(tempDir, "llm-wiki-note");
   fs.writeFileSync(noExtFile, "No extension, but clearly UTF-8 text.\n");
   const binaryFile = path.join(tempDir, "artifact.bin");
@@ -87,11 +111,29 @@ async function main() {
   const home = await get("/");
   const traversal = await get(`/root/${encodeURIComponent(root.id)}/../../../../etc/passwd`);
   const markdown = await get(`/root/${encodeURIComponent(root.id)}/${tempRel}`);
+  const dirByName = await get(`/root/${encodeURIComponent(root.id)}/${routeRel(root.realPath, tempDir)}?sort=name&order=asc`);
+  const dirByDate = await get(`/root/${encodeURIComponent(root.id)}/${routeRel(root.realPath, tempDir)}?sort=date&order=desc`);
+  const recent = await get(`/recent?root=${encodeURIComponent(root.id)}`);
+  const search = await get(`/search?root=${encodeURIComponent(root.id)}&q=SearchNeedle`);
   const text = await get(`/root/${encodeURIComponent(root.id)}/${routeRel(root.realPath, textFile)}`);
   const noExt = await get(`/root/${encodeURIComponent(root.id)}/${routeRel(root.realPath, noExtFile)}`);
   const binary = await get(`/root/${encodeURIComponent(root.id)}/${routeRel(root.realPath, binaryFile)}`);
   const rawText = await get(`/raw/${encodeURIComponent(root.id)}/${routeRel(root.realPath, textFile)}`);
   const download = await get(`/download/${encodeURIComponent(root.id)}/${routeRel(root.realPath, textFile)}`);
+  const createdReview = await post("/api/review", {
+    title: "Smoke review item",
+    url: "https://example.com/review",
+    source_app: "omnara",
+    chat_id: "chat-smoke",
+    session_id: "session-smoke",
+    project: "artifact-gateway",
+    source_agent: "fable"
+  });
+  const reviewItem = JSON.parse(createdReview.body);
+  const reviewList = await get("/api/review?status=pending");
+  const reviewPage = await get("/review");
+  const reviewed = await post(`/api/review/${reviewItem.id}/reviewed`);
+  const reviewedList = await get("/api/review?status=reviewed");
 
   const checks = [
     ["missing config fails clearly", missingConfig.status !== 0 && missingConfig.stderr.includes("Missing config file")],
@@ -103,14 +145,25 @@ async function main() {
     ["path traversal blocked", traversal.status >= 400],
     ["markdown fenced code", markdown.status === 200 && markdown.body.includes('<pre><code class="language-js">') && markdown.body.includes("const answer = 42;")],
     ["markdown inline code", markdown.status === 200 && markdown.body.includes("<code>inline code</code>")],
+    ["markdown frontmatter title", markdown.status === 200 && markdown.body.includes("<h1>Captain Smoke Report</h1>")],
+    ["markdown table of contents", markdown.status === 200 && markdown.body.includes('class="toc"') && markdown.body.includes('href="#smoke-report"')],
+    ["markdown wiki links", markdown.status === 200 && markdown.body.includes('/root/llmwiki/notes/linked.md') && markdown.body.includes("Wiki label")],
     ["markdown fences not paragraphs", markdown.status === 200 && !markdown.body.includes("<p>```js</p>") && !markdown.body.includes("<p>```</p>")],
     ["markdown relative links", markdown.status === 200 && markdown.body.includes('/root/llmwiki/notes/linked.md')],
     ["markdown relative images", markdown.status === 200 && markdown.body.includes('/raw/llmwiki/notes/image.png')],
+    ["directory sort by name", dirByName.status === 200 && dirByName.body.indexOf("alpha.md") < dirByName.body.indexOf("zulu.md")],
+    ["directory sort by date", dirByDate.status === 200 && dirByDate.body.indexOf("zulu.md") < dirByDate.body.indexOf("alpha.md")],
+    ["recent files view", recent.status === 200 && recent.body.includes("Recent Files") && recent.body.indexOf("zulu.md") < recent.body.indexOf("alpha.md")],
+    ["search finds text content", search.status === 200 && search.body.includes("zulu.md") && search.body.includes("content")],
     ["txt renders inline detail page", text.status === 200 && text.headers["content-type"].includes("text/html") && text.body.includes("<pre>") && text.body.includes("Plain text should render inline") && text.body.includes(">Download<")],
     ["no-extension text renders via heuristic", noExt.status === 200 && noExt.headers["content-type"].includes("text/html") && noExt.body.includes("looks like UTF-8 text") && noExt.body.includes("No extension, but clearly UTF-8 text.")],
     ["binary root route renders html hex preview", binary.status === 200 && binary.headers["content-type"].includes("text/html") && binary.body.includes("hex/ascii preview") && binary.body.includes("00000000")],
     ["raw route is not forced attachment", rawText.status === 200 && !rawText.headers["content-disposition"] && rawText.body.includes("Plain text should render inline")],
-    ["download route is attachment", download.status === 200 && String(download.headers["content-disposition"] || "").startsWith("attachment;") && download.body.includes("Plain text should render inline")]
+    ["download route is attachment", download.status === 200 && String(download.headers["content-disposition"] || "").startsWith("attachment;") && download.body.includes("Plain text should render inline")],
+    ["review enqueue API", createdReview.status === 201 && reviewItem.title === "Smoke review item" && reviewItem.source_app === "omnara"],
+    ["review list API", reviewList.status === 200 && JSON.parse(reviewList.body).some((item) => item.id === reviewItem.id && item.status === "pending")],
+    ["review page renders", reviewPage.status === 200 && reviewPage.body.includes("Review Queue") && reviewPage.body.includes("Smoke review item") && reviewPage.body.includes("chat:chat-smoke")],
+    ["review mark reviewed API", reviewed.status === 200 && JSON.parse(reviewed.body).status === "reviewed" && JSON.parse(reviewedList.body).some((item) => item.id === reviewItem.id && item.status === "reviewed")]
   ];
 
   for (const [name, ok] of checks) {
