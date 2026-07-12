@@ -611,35 +611,40 @@ function tailscaleNote() {
 function shell(req, title, body, active = "") {
   const local = `http://${req.headers.host || `127.0.0.1:${config.port}`}`;
   const setupLink = `<a class="${active === "/setup" ? "on" : ""}" href="/setup">Setup</a>`;
-  const appLinks = config.setupRequired ? "" : `<a class="${active === "/" ? "on" : ""}" href="/">Roots</a><a class="${active === "/recent" ? "on" : ""}" href="/recent">Recent</a><a class="${active === "/search" ? "on" : ""}" href="/search">Search</a><a class="${active === "/review" ? "on" : ""}" href="/review">Review</a><a class="${active === "/artifacts" ? "on" : ""}" href="/artifacts">Artifacts</a><a class="${active === "/shares" ? "on" : ""}" href="/shares">Shares</a>`;
+  const appLinks = config.setupRequired ? "" : `<a class="${active === "/roots" ? "on" : ""}" href="/roots">Roots</a><a class="${active === "/recent" ? "on" : ""}" href="/recent">Recent</a><a class="${active === "/search" ? "on" : ""}" href="/search">Search</a><a class="${active === "/review" ? "on" : ""}" href="/review">Review</a><a class="${active === "/artifacts" ? "on" : ""}" href="/artifacts">Artifacts</a><a class="${active === "/shares" ? "on" : ""}" href="/shares">Shares</a>`;
   return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(title)} · Artifact Gateway</title><link rel="stylesheet" href="/public/styles.css"></head><body>
   <header><a class="brand" href="/">Artifact Gateway <small>v${esc(config.version)}</small></a><nav>${appLinks}${setupLink}<a class="${active === "/about" ? "on" : ""}" href="/about">About</a><a href="/help">Help</a></nav></header>
-  <main><div class="status"><span>Private local mode</span><span>Local: <code>${esc(local)}</code></span><span>Tailscale: <code>${esc(tailscaleNote())}</code></span></div>${body}</main></body></html>`;
+  <main><div class="status"><span>${config.setupRequired ? "Setup-only mode" : "Private local mode"}</span><span>Local: <code>${esc(local)}</code></span><span>Tailnet: <code>${esc(tailscaleNote())}</code></span></div>${body}</main></body></html>`;
 }
 
 function publicShell(title, body) {
-  return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(title)} · Artifact Gateway Share</title><link rel="stylesheet" href="/public/styles.css"></head><body>
+  return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(title)} · Artifact Gateway Share</title><link rel="stylesheet" href="/public/styles.css"></head><body class="share-shell">
   <header><a class="brand" href="/">Artifact Gateway <small>v${esc(config.version)}</small></a><nav><span class="badge">unlisted share</span></nav></header>
-  <main><div class="status"><span>Public unlisted link</span><span>Only this artifact is exposed</span><span>No directory listing</span></div>${body}</main></body></html>`;
+  <main><div class="status"><span>Public unlisted link</span><span>One file exposed by token</span><span>No root or directory listing</span></div>${body}</main></body></html>`;
 }
 
 function homepageBody() {
   return `<section class="landing">
-    <div>
-      <p class="eyebrow">Private-first artifact browser</p>
-      <h1>Review LLM Wiki folders and agent outputs from any device on your tailnet.</h1>
-      <p>Artifact Gateway is a small local web app for browsing allowlisted Markdown, HTML, PDFs, images, logs, code, reports, and queued review items without publishing them to a hosted SaaS.</p>
-      <div class="actions"><a href="/setup">Setup</a><a href="/">Open roots</a></div>
+    <div class="landing-main">
+      <p class="eyebrow">Private artifact observatory</p>
+      <h1>Inspect agent output without moving the archive.</h1>
+      <p>Artifact Gateway runs on your machine, opens only the folders you allow, and gives you a calm console for Markdown, reports, logs, PDFs, images, code, review queues, and tokenized public shares.</p>
+      <div class="actions"><a class="primary" href="/setup">Setup path</a><a href="/about">Safety model</a></div>
     </div>
-    <aside class="terminal-card"><b>Quick start</b><code>npm install</code><code>npm run gateway -- init --root ~/llmwiki --label "LLM Wiki"</code><code>npm start</code></aside>
+    <aside class="terminal-card"><p class="eyebrow">Field Notes</p><b>Three deliberate zones</b><p class="scope">Local roots stay private. Tailnet browsing is opt-in. Public shares reveal one selected file by unguessable token.</p><code>npm install</code><code>npm run gateway -- init --root ~/llmwiki --label "LLM Wiki"</code><code>npm start</code></aside>
+  </section>
+  <section class="workflow">
+    <article><h2>1. Choose roots locally</h2><p>Point the gateway at narrow folders such as <code>~/llmwiki</code> or a project artifact directory. Broad roots are refused by setup.</p></article>
+    <article><h2>2. Browse on tailnet</h2><p>Use the private app for roots, recent files, search, review items, and share management from trusted devices.</p></article>
+    <article><h2>3. Publish one artifact</h2><p>When something should leave the tailnet, create an unlisted share for that file only. Directory traversal and private links stay closed.</p></article>
   </section>
   <section class="feature-grid">
-    <article><b>For LLM Wiki folders</b><p>Browse notes, generated reports, Markdown links, headings, source text, and recent files from a phone, tablet, or another laptop.</p></article>
-    <article><b>For agent artifacts</b><p>Inspect HTML previews, PDFs, images, logs, JSON, diffs, code, and registered outputs under narrow local roots.</p></article>
-    <article><b>For review queues</b><p>Let Omnara, Paseo, phone shortcuts, or agents enqueue URLs and tasks through the local review API.</p></article>
-    <article><b>Why tailnet-first</b><p>Your files stay on the machine running the gateway. It binds to localhost, and Tailscale Serve provides private device access when you opt in.</p></article>
+    <article><b>Wiki-grade reading</b><p>Markdown headings, source toggles, wiki links, and readable text previews for notes and generated reports.</p></article>
+    <article><b>Artifact viewers</b><p>HTML, PDF, image, log, JSON, diff, and code previews stay inside allowlisted roots and sandboxed frames.</p></article>
+    <article><b>Review queue</b><p>Agents and shortcuts can enqueue links or tasks locally, then you clear them from one operational surface.</p></article>
+    <article><b>Share console</b><p>Public pages are unlisted, tokenized, and scoped to one file, with raw and download controls kept explicit.</p></article>
   </section>
-  <section class="panel"><h2>Safety Model</h2><div class="compact-list"><span>Allowlisted roots only</span><span>No <code>~</code> or <code>/</code> default</span><span>Localhost bind by default</span><span>Tailscale Serve optional</span><span>No public Funnel or internet exposure by default</span><span>Writes only <code>.gateway/*.json</code></span></div></section>`;
+  <section class="panel"><p class="eyebrow">Safety Model</p><h2>Small surface, visible boundaries.</h2><div class="compact-list"><span>Allowlisted roots only</span><span>No <code>~</code> or <code>/</code> default</span><span>Localhost bind by default</span><span>Tailscale Serve optional</span><span>Public tunnel needs only homepage/setup/help/static and <code>/share/&lt;token&gt;</code></span><span>Writes only <code>.gateway/*.json</code></span></div></section>`;
 }
 
 function setupBody() {
@@ -650,19 +655,21 @@ function setupBody() {
   const roots = config.roots.length
     ? config.roots.map((root) => `<a class="row ${root.exists ? "" : "disabled"}" href="${root.exists ? `/root/${encodeURIComponent(root.id)}` : "#"}"><b>${esc(root.label || root.id)}</b><span>${root.exists ? "available" : "missing"} · <code>${esc(root.path)}</code></span></a>`).join("")
     : `<p class="empty">No roots configured yet. Setup mode does not expose files.</p>`;
-  return `<section class="panel"><p class="eyebrow">Setup</p><h1>Configure one narrow root, then start the gateway.</h1><p>${configStatus}</p><div class="setup-steps">
+  return `<section class="hero"><div class="hero-copy"><p class="eyebrow">Setup Console</p><h1>Give the gateway one narrow shelf to watch.</h1><p>${configStatus}</p><p class="muted">Setup mode does not expose files. Once a config exists, the private app can browse only roots listed in that config.</p></div><aside class="terminal-card"><b>Access model</b><p class="scope">Localhost is the control surface. Tailscale Serve makes the same private app reachable to your devices. Public shares are separate token pages for individual files.</p><span class="badge">${config.setupRequired ? "not configured" : "configured"}</span></aside></section>
+  <section class="panel"><p class="eyebrow">Copy-Paste Path</p><div class="setup-steps">
     <div><b>1. Install</b><code>npm install</code></div>
     <div><b>2. Create config</b><code>${esc(command)}</code></div>
     <div><b>3. Start locally</b><code>npm start</code></div>
     <div><b>4. Optional tailnet access</b><code>${esc(tailscaleNote())}</code></div>
   </div><p class="muted">Use a project folder such as <code>~/llmwiki</code>, <code>~/LLMWiki</code>, or <code>/srv/llmwiki</code>. The init command refuses broad roots like <code>~</code> and <code>/</code>.</p></section>
-  <section class="grid"><div><h2>Configured Roots</h2>${roots}</div><div><h2>Copy-Paste Review API</h2><pre>curl -s -X POST http://127.0.0.1:${esc(config.port)}/api/review \\
+  <section class="grid"><div class="panel"><h2>Configured Roots</h2>${roots}</div><div class="panel"><h2>Copy-Paste Review API</h2><pre>curl -s -X POST http://127.0.0.1:${esc(config.port)}/api/review \\
   -H 'content-type: application/json' \\
   -d '{"title":"Review latest report","url":"https://example.invalid/report","source_app":"agent"}'</pre></div></section>`;
 }
 
 function setupOnly(req, res, url) {
-  if (req.method === "GET" && ["/", "/setup"].includes(url.pathname)) return send(res, 200, shell(req, "Setup", setupBody(), "/setup"));
+  if (req.method === "GET" && url.pathname === "/") return send(res, 200, shell(req, "Artifact Gateway", homepageBody()));
+  if (req.method === "GET" && url.pathname === "/setup") return send(res, 200, shell(req, "Setup", setupBody(), "/setup"));
   if (req.method === "GET" && url.pathname === "/about") return send(res, 200, shell(req, "About", homepageBody(), "/about"));
   if (req.method === "GET" && url.pathname === "/help") return send(res, 200, shell(req, "Help", `<section class="panel"><h1>Help</h1><p>Setup mode is active because no config file exists.</p><p>Create one with <code>npm run gateway -- init --root ~/llmwiki --label "LLM Wiki"</code>, then restart with <code>npm start</code>.</p></section>`));
   if (url.pathname.startsWith("/api/")) return send(res, 503, JSON.stringify({ ok: false, setupRequired: true, configPath: config.configPath }), "application/json; charset=utf-8");
@@ -734,19 +741,23 @@ function publicSharePage(token) {
   const title = share.title || path.basename(r.abs);
   const raw = `/share/${encodeURIComponent(token)}/raw`;
   const download = `/share/${encodeURIComponent(token)}/download`;
+  const created = share.createdAt || share.created_at ? new Date(share.createdAt || share.created_at).toLocaleString() : "";
+  const expires = share.expiresAt ? new Date(share.expiresAt).toLocaleString() : "";
+  const meta = `<aside class="share-aside"><p class="eyebrow">Share Scope</p><p><span class="badge">unlisted</span></p><p class="muted">Anyone with this link can view this one artifact. Private gateway routes and relative file links are not exposed here.</p><dl class="meta"><div><dt>Kind</dt><dd>${esc(k)}</dd></div><div><dt>Size</dt><dd>${st.size.toLocaleString()} bytes</dd></div><div><dt>MIME</dt><dd>${esc(type)}</dd></div><div><dt>${expires ? "Expires" : "Created"}</dt><dd>${esc(expires || created || "active")}</dd></div></dl></aside>`;
+  const hero = (pageTitle) => `<section class="share-hero"><div class="share-title"><p class="eyebrow">Public Artifact</p><h1>${esc(pageTitle)}</h1>${share.note ? `<p>${esc(share.note)}</p>` : ""}<div class="actions"><a class="primary" href="${raw}">Raw</a><a href="${download}">Download</a></div></div>${meta}</section>`;
   let preview = fallbackPreview(r.abs, st, k, type, path.basename(r.rel));
   if (k === "markdown") {
     const p = readPreview(r.abs);
     const fm = frontmatter(p.text);
     const pageTitle = share.title || fm.data.title || path.basename(r.abs);
     preview = `${tocMarkup(headings(fm.body))}<article class="markdown">${markdown(fm.body, r.root.id, r.rel, { publicShare: true })}</article><details><summary>Source</summary><pre>${esc(p.text)}</pre></details>`;
-    return publicShell(pageTitle, `<section class="panel"><p class="eyebrow">Unlisted Artifact</p><h1>${esc(pageTitle)}</h1><p class="muted">Anyone with this unlisted link can view this one shared file. Relative Markdown file links are disabled on public share pages.</p>${share.note ? `<p>${esc(share.note)}</p>` : ""}<p>${esc(k)} · ${esc(type)} · ${st.size.toLocaleString()} bytes</p><div class="actions"><a href="${raw}">Raw</a><a href="${download}">Download</a></div>${preview}</section>`);
+    return publicShell(pageTitle, `${hero(pageTitle)}<section class="reading-frame">${preview}</section>`);
   }
   if (k === "html") preview = `<iframe sandbox src="${raw}"></iframe>`;
   else if (k === "image") preview = `<img class="preview" src="${raw}" alt="">`;
   else if (k === "pdf") preview = `<embed src="${raw}" type="application/pdf">`;
   else if (k === "text") preview = `<pre>${esc(readPreview(r.abs).text)}</pre>`;
-  return publicShell(title, `<section class="panel"><p class="eyebrow">Unlisted Artifact</p><h1>${esc(title)}</h1><p class="muted">Anyone with this unlisted link can view this one shared file. Directory browsing and private gateway routes are not exposed by this page.</p>${share.note ? `<p>${esc(share.note)}</p>` : ""}<p>${esc(k)} · ${esc(type)} · ${st.size.toLocaleString()} bytes</p><div class="actions"><a href="${raw}">Raw</a><a href="${download}">Download</a></div>${preview}</section>`);
+  return publicShell(title, `${hero(title)}<section class="reading-frame">${preview}</section>`);
 }
 
 async function body(req) {
@@ -837,9 +848,12 @@ async function handler(req, res) {
       return res.end();
     }
     if (req.method === "GET" && url.pathname === "/") {
+      return send(res, 200, shell(req, "Artifact Gateway", homepageBody()));
+    }
+    if (req.method === "GET" && url.pathname === "/roots") {
       const roots = config.roots.map((r) => `<a class="card ${r.exists ? "" : "disabled"}" href="${r.exists ? `/root/${encodeURIComponent(r.id)}` : "#"}"><b>${esc(r.label || r.id)}</b><code>${esc(r.path)}</code><span>${r.exists ? "available" : "missing"} · ${esc(r.description || "")}</span></a>`).join("");
       const recent = registry().slice(0, 8).map(artifactRow).join("") || `<p class="empty">No registered artifacts yet.</p>`;
-      return send(res, 200, shell(req, "Roots", `<section class="hero"><h1>Browse allowlisted personal files and agent artifacts.</h1><div><b>Quick register</b><code>npm run gateway -- register &lt;path&gt; --title "..."</code></div></section><section class="grid"><div><h2>Roots</h2>${roots}</div><div><h2>Recent Artifacts</h2>${recent}</div></section>`, "/"));
+      return send(res, 200, shell(req, "Roots", `<section class="hero"><div class="hero-copy"><p class="eyebrow">Private Console</p><h1>Browse the shelves you explicitly opened.</h1><p>Roots are resolved through the allowlist before any file is read. Use this private surface for browsing, search, review, registration, and share management.</p></div><aside class="terminal-card"><b>Quick register</b><p class="scope">Register a generated file under an allowlisted root, then reopen it from the artifact list.</p><code>npm run gateway -- register &lt;path&gt; --title "..."</code></aside></section><section class="grid"><div><h2>Roots</h2>${roots}</div><div><h2>Recent Artifacts</h2>${recent}</div></section>`, "/roots"));
     }
     if (req.method === "GET" && url.pathname === "/about") {
       return send(res, 200, shell(req, "About", homepageBody(), "/about"));
@@ -851,7 +865,7 @@ async function handler(req, res) {
       const rootId = url.searchParams.get("root") || "";
       const rows = recentFiles(rootId).map((item) => fileRow(item)).join("") || `<p class="empty">No files found.</p>`;
       const form = `<form class="toolbar" method="get" action="/recent"><label>Root <select name="root">${rootOptions(rootId)}</select></label><button>Filter</button></form>`;
-      return send(res, 200, shell(req, "Recent Files", `<section class="panel"><h1>Recent Files</h1>${form}${rows}</section>`, "/recent"));
+      return send(res, 200, shell(req, "Recent Files", `<section class="panel"><p class="eyebrow">Time Ordered</p><h1>Recent Files</h1><p class="muted">Newest files across allowlisted roots, capped for quick inspection.</p>${form}${rows}</section>`, "/recent"));
     }
     if (req.method === "GET" && url.pathname === "/search") {
       const q = url.searchParams.get("q") || "";
@@ -859,7 +873,7 @@ async function handler(req, res) {
       const results = q ? searchFiles(q, rootId) : [];
       const rows = results.map((item) => fileRow(item, ` · ${item.match}`)).join("") || `<p class="empty">${q ? "No matches found." : "Search filenames, paths, and bounded Markdown/text contents."}</p>`;
       const form = `<form class="toolbar" method="get" action="/search"><input name="q" value="${esc(q)}" placeholder="Search files"><select name="root">${rootOptions(rootId)}</select><button>Search</button></form>`;
-      return send(res, 200, shell(req, "Search", `<section class="panel"><h1>Search</h1>${form}${rows}</section>`, "/search"));
+      return send(res, 200, shell(req, "Search", `<section class="panel"><p class="eyebrow">Path + Text</p><h1>Search</h1><p class="muted">Search is bounded to filenames, paths, and readable Markdown/text content under configured roots.</p>${form}${rows}</section>`, "/search"));
     }
     if (req.method === "GET" && url.pathname === "/review") {
       const status = url.searchParams.get("status") || "pending";
@@ -871,16 +885,16 @@ async function handler(req, res) {
         .filter((item) => !source || item.source_app === source)
         .sort((a, b) => (a.status === b.status ? Date.parse(b.created_at) - Date.parse(a.created_at) : a.status === "pending" ? -1 : 1));
       const form = `<form class="toolbar" method="get" action="/review"><select name="status"><option value="pending" ${status === "pending" ? "selected" : ""}>Pending</option><option value="reviewed" ${status === "reviewed" ? "selected" : ""}>Reviewed</option><option value="all" ${status === "all" ? "selected" : ""}>All</option></select><select name="source_app"><option value="">All sources</option>${sources.map((name) => `<option value="${esc(name)}" ${source === name ? "selected" : ""}>${esc(name)}</option>`).join("")}</select><button>Filter</button></form>`;
-      return send(res, 200, shell(req, "Review Queue", `<section class="panel"><h1>Review Queue</h1>${form}${reviewRows(items)}</section>`, "/review"));
+      return send(res, 200, shell(req, "Review Queue", `<section class="panel"><p class="eyebrow">Incoming Work</p><h1>Review Queue</h1><p class="muted">Local agents and shortcuts can drop links here without opening filesystem access beyond the configured gateway.</p>${form}${reviewRows(items)}</section>`, "/review"));
     }
     if (req.method === "GET" && url.pathname === "/artifacts") {
       const rows = registry().map(artifactRow).join("") || `<p class="empty">No registered artifacts yet.</p>`;
-      return send(res, 200, shell(req, "Artifacts", `<section class="panel"><h1>Registered Artifacts</h1>${rows}</section>`, "/artifacts"));
+      return send(res, 200, shell(req, "Artifacts", `<section class="panel"><p class="eyebrow">Pinned Output</p><h1>Registered Artifacts</h1>${rows}</section>`, "/artifacts"));
     }
     if (req.method === "GET" && url.pathname === "/shares") {
       const rows = shareRows(req, publicShares());
       const form = `<form class="toolbar" method="post" action="/api/shares"><label>Root <select name="root">${rootOptions("")}</select></label><input name="path" placeholder="relative/path.md"><input name="title" placeholder="Title"><input name="expires" placeholder="Expires YYYY-MM-DD"><input name="note" placeholder="Note"><button>Share unlisted</button></form>`;
-      return send(res, 200, shell(req, "Public Shares", `<section class="panel"><h1>Unlisted Public Shares</h1><p class="muted">Shares expose only one file by unguessable token. Manage this page only through the private gateway, not the public tunnel.</p>${form}${rows}</section>`, "/shares"));
+      return send(res, 200, shell(req, "Public Shares", `<section class="panel"><p class="eyebrow">Tokenized Public Artifacts</p><h1>Unlisted Public Shares</h1><p class="muted">Shares expose only one file by unguessable token. Manage this page only through the private gateway, not the public tunnel.</p>${form}${rows}</section>`, "/shares"));
     }
     if (req.method === "GET" && url.pathname === "/help") {
       return send(res, 200, shell(req, "Help", `<section class="panel"><h1>Help</h1><p>Start: <code>npm start</code></p><p>Tailscale: <code>${esc(tailscaleNote())}</code></p><p>Only paths under <code>gateway.config.json</code> roots are served.</p></section>`));
