@@ -71,6 +71,7 @@ Usage:
   npm run gateway -- register <path> --title "Title" [--tags a,b] [--source-task id]
   npm run gateway -- list
   npm run gateway -- share create --root llmwiki --path relative/file.md [--title "Title"] [--expires 2026-08-01]
+  npm run gateway -- share create --root llmwiki --path notes/subfolder   (folder share; use --path . for the whole root)
   npm run gateway -- share list
   npm run gateway -- share disable <token>
   npm run gateway -- share delete <token>

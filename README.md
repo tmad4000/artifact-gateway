@@ -4,7 +4,7 @@ Private-first browser for LLM Wiki folders, agent artifacts, and review queues.
 
 Artifact Gateway runs on your own machine, reads only the folders you allowlist, and gives you a compact browser UI for Markdown, HTML, PDFs, images, logs, code, reports, recent files, search results, and queued review items. It is useful when the files live on a laptop, mini, or server and you want to review them from another device through a private Tailscale tailnet.
 
-Version: `v0.1.0`
+Version: `v0.2.0`
 
 ## Who It Is For
 
@@ -88,7 +88,7 @@ Minimal config:
 
 ```json
 {
-  "version": "0.1.0",
+  "version": "0.2.0",
   "port": 9476,
   "privacyMode": "local-private",
   "roots": [
@@ -113,6 +113,8 @@ Keep root IDs stable if you bookmark pages.
 - `/search` searches filenames, paths, and bounded Markdown/text contents.
 - `/review` shows queued review items.
 - `/artifacts` shows explicitly registered artifacts.
+- `/root/<id>` is a folder landing page: title, description, file count, last-updated, breadcrumbs, README/index rendering, sort controls, and a `Share folder unlisted` action. Deeper folders get the same breadcrumb/README treatment.
+- Markdown entries in folder listings show friendly titles from frontmatter or the first heading.
 
 ## Artifact CLI
 
@@ -128,33 +130,54 @@ Registry fields: `title`, `path`, `root_id`, `rel_path`, `kind`, `created_at`, `
 
 ## Unlisted Public Shares
 
-Unlisted shares are recorded separately in `.gateway/public-shares.json`. Each share exposes exactly one file under an allowlisted root through a high-entropy token URL:
+Unlisted shares are recorded separately in `.gateway/public-shares.json`. Each share exposes exactly one file **or one folder** under an allowlisted root through a high-entropy token URL:
 
 ```text
-https://artifact-gateway.jacobcole.net/share/<token>
-https://artifact-gateway.jacobcole.net/share/<token>/raw
-https://artifact-gateway.jacobcole.net/share/<token>/download
+https://artifact-gateway.jacobcole.net/share/<token>              # file page, or folder landing page
+https://artifact-gateway.jacobcole.net/share/<token>/raw          # file share raw bytes
+https://artifact-gateway.jacobcole.net/share/<token>/download     # file share download
+
+https://artifact-gateway.jacobcole.net/share/<token>/browse/<sub/path>    # folder share: nested folder or file view
+https://artifact-gateway.jacobcole.net/share/<token>/raw/<sub/path>       # folder share: nested raw bytes
+https://artifact-gateway.jacobcole.net/share/<token>/download/<sub/path>  # folder share: nested download
 ```
 
 Create and manage shares from the private local or tailnet gateway:
 
 ```bash
+# Single file
 npm run gateway -- share create --root llmwiki --path reports/demo.md --title "Demo report"
 npm run gateway -- share create --root llmwiki --path reports/demo.md --title "Demo report" --expires 2026-08-01 --note "Unlisted captain preview"
+
+# Whole folder (auto-detected when the path is a directory)
+npm run gateway -- share create --root llmwiki --path reports --title "Reports folder"
+npm run gateway -- share create --root llmwiki --path . --title "Whole wiki"   # entire allowlisted root
+
 npm run gateway -- share list
 npm run gateway -- share disable <token>
 npm run gateway -- share delete <token>
 ```
 
-The file detail page also has a `Share unlisted` action, and `/shares` lists current shares with open, disable, and delete controls. Keep `/shares` and `/api/shares*` private.
+Equivalent private API (keep off the public tunnel):
+
+```bash
+curl -s -X POST http://127.0.0.1:9476/api/shares \
+  -H 'content-type: application/json' -H 'accept: application/json' \
+  -d '{"root":"llmwiki","path":"reports","title":"Reports folder","note":"Unlisted folder"}'
+```
+
+File detail pages have a `Share unlisted` action, folder pages have a `Share folder unlisted` action, and `/shares` lists current shares with open, disable, and delete controls. Keep `/shares` and `/api/shares*` private.
 
 Share safety:
 
-- Shares only resolve files inside configured allowlisted roots.
-- Directories cannot be shared, and public routes never list directories.
+- Shares only resolve files and folders inside configured allowlisted roots.
+- Folder shares are bounded to the selected folder after realpath resolution — sub-paths that escape the shared folder (or the allowlisted root) return 404/403.
+- Folder shares exclude dangerous internals on both listing and fetch: `.git`, `.gateway`, `node_modules`, all dotfiles/hidden entries (including `.env*`), and key/cert-looking files (`*.pem`, `*.key`, `id_rsa*`, …). Sharing such a path directly is refused at creation.
 - Disabled, deleted, expired, missing, or moved-outside-root shares return 404.
 - Public share pages do not reveal local absolute paths.
-- Markdown shares render with raw HTML disabled. Relative Markdown file and image links are disabled on the public share page instead of being rewritten to private gateway routes.
+- Markdown renders with raw HTML disabled. In single-file shares, relative links are neutralized. In folder shares, relative links and `[[wiki links]]` are rewritten to `/share/<token>/browse|raw/...` only when the target stays inside the shared folder; anything else is neutralized.
+- Folder shares render a `README.md`/`index.md` as the landing body when present, and show friendly page titles from Markdown frontmatter/headings.
+- No zip/download-all in this slice; individual file raw/download only.
 
 Public Cloudflare Tunnel ingress should permit only:
 

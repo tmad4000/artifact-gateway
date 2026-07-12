@@ -14,7 +14,22 @@ const REVIEW_QUEUE_PATH = path.join(REGISTRY_DIR, "review-queue.json");
 const PUBLIC_SHARES_PATH = path.join(REGISTRY_DIR, "public-shares.json");
 const PUBLIC_DIR = path.join(ROOT, "public");
 const WALK_LIMIT = 1200;
-const DEFAULT_VERSION = "0.1.0";
+const DEFAULT_VERSION = "0.2.0";
+
+const EXCLUDED_ENTRY_NAMES = new Set([".git", ".gateway", "node_modules", ".DS_Store", "__pycache__", ".venv", ".cache"]);
+
+function isExcludedEntry(name) {
+  const n = String(name || "");
+  if (EXCLUDED_ENTRY_NAMES.has(n)) return true;
+  if (n.startsWith(".")) return true;
+  if (/^(id_rsa|id_ed25519|id_ecdsa)(\..*)?$/i.test(n)) return true;
+  if (/\.(pem|key|p8|p12|keychain)$/i.test(n)) return true;
+  return false;
+}
+
+function relContainsExcluded(rel) {
+  return String(rel || "").split("/").filter(Boolean).some(isExcludedEntry);
+}
 
 function esc(s) {
   return String(s).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&#39;");
@@ -212,8 +227,28 @@ function isExternalOrAbsolute(target) {
   return /^(?:[a-z][a-z0-9+.-]*:|\/\/|#|\/)/i.test(target);
 }
 
+function shareSubUrl(token, section, subRel = "") {
+  return `/share/${encodeURIComponent(token)}/${section}${subRel ? `/${encodeRel(subRel)}` : ""}`;
+}
+
+function withinBase(base, rel) {
+  const inside = base ? path.posix.relative(base, rel) : rel;
+  if (inside.startsWith("..") || path.posix.isAbsolute(inside)) return null;
+  return inside;
+}
+
 function markdownRoute(target, env, prefix = "root") {
   if (!target) return target;
+  if (env.folderShare) {
+    if (/^(?:[a-z][a-z0-9+.-]*:|\/\/|#)/i.test(target)) return target;
+    const { pathname, query, hash } = splitUrlRef(target);
+    if (!pathname || pathname.startsWith("/")) return "#";
+    const base = env.rel ? path.posix.dirname(env.rel.split(path.sep).join("/")) : "";
+    const normalized = path.posix.normalize(path.posix.join(base === "." ? "" : base, pathname));
+    const inside = withinBase(env.folderShare.base, normalized);
+    if (inside === null || relContainsExcluded(inside)) return "#";
+    return `${shareSubUrl(env.folderShare.token, prefix === "raw" ? "raw" : "browse", inside)}${query}${hash}`;
+  }
   if (env.publicShare) return /^(?:[a-z][a-z0-9+.-]*:|\/\/|#)/i.test(target) ? target : "#";
   if (isExternalOrAbsolute(target)) return target;
   const { pathname, query, hash } = splitUrlRef(target);
@@ -246,10 +281,19 @@ md.renderer.rules.heading_open = (tokens, idx, options, env, self) => {
 };
 
 function markdown(src, rootId, rel, opts = {}) {
-  const body = opts.publicShare
-    ? String(src).replace(/\[\[([^\]\n]+)\]\]/g, (whole, inner) => esc(String(inner).split("|")[1] || String(inner).split("|")[0]))
-    : rewriteWikiLinks(src, rootId, rel);
-  return md.render(body, { rootId, rel, publicShare: Boolean(opts.publicShare) });
+  let body;
+  if (opts.folderShare) {
+    body = rewriteWikiLinks(src, rootId, rel, (resolvedRel) => {
+      const inside = withinBase(opts.folderShare.base, resolvedRel.split(path.sep).join("/"));
+      if (inside === null || relContainsExcluded(inside)) return "";
+      return shareSubUrl(opts.folderShare.token, "browse", inside);
+    });
+  } else if (opts.publicShare) {
+    body = String(src).replace(/\[\[([^\]\n]+)\]\]/g, (whole, inner) => esc(String(inner).split("|")[1] || String(inner).split("|")[0]));
+  } else {
+    body = rewriteWikiLinks(src, rootId, rel);
+  }
+  return md.render(body, { rootId, rel, publicShare: Boolean(opts.publicShare), folderShare: opts.folderShare || null });
 }
 
 function slugify(value) {
@@ -445,27 +489,54 @@ function resolveWikiLink(rootId, currentRel, target) {
   return found?.rel || "";
 }
 
-function rewriteWikiLinks(src, rootId, rel) {
+function rewriteWikiLinks(src, rootId, rel, linkFor = null) {
   return String(src).replace(/\[\[([^\]\n]+)\]\]/g, (whole, inner) => {
     const [target, label] = String(inner).split("|");
     const resolved = resolveWikiLink(rootId, rel, target);
     if (!resolved) return esc(label || target);
-    return `[${label || target}](${fileUrl("root", rootId, resolved)})`;
+    const href = linkFor ? linkFor(resolved) : fileUrl("root", rootId, resolved);
+    if (!href) return esc(label || target);
+    return `[${label || target}](${href})`;
   });
 }
 
-function directoryEntries(r, sort, order) {
+function markdownTitle(abs) {
+  try {
+    const text = decodeUtf8(readBytes(abs, 4096).buffer);
+    const fm = frontmatter(text);
+    if (fm.data.title) return fm.data.title;
+    const heading = fm.body.match(/^#\s+(.+?)\s*#*\s*$/m);
+    return heading ? heading[1].replace(/[*_`]/g, "") : "";
+  } catch {
+    return "";
+  }
+}
+
+function findReadme(dirAbs) {
+  try {
+    const entries = fs.readdirSync(dirAbs);
+    for (const candidate of ["README.md", "readme.md", "Readme.md", "index.md", "INDEX.md"]) {
+      if (entries.includes(candidate)) return candidate;
+    }
+  } catch {
+    // Directory may be unreadable; treat as no README.
+  }
+  return "";
+}
+
+function directoryEntries(r, sort, order, opts = {}) {
   const selectedSort = ["name", "date", "type", "size"].includes(sort) ? sort : "name";
   const selectedOrder = order === "desc" ? "desc" : "asc";
   const direction = selectedOrder === "desc" ? -1 : 1;
   return fs.readdirSync(r.abs, { withFileTypes: true })
-    .filter((e) => !e.name.startsWith(".git"))
+    .filter((e) => (opts.publicShare ? !isExcludedEntry(e.name) : !e.name.startsWith(".git")))
     .map((e) => {
       const child = r.rel ? `${r.rel}/${e.name}` : e.name;
       const abs = path.join(r.abs, e.name);
       const st = fs.statSync(abs);
       const isDirectory = e.isDirectory();
-      return { child, name: e.name, isDirectory, kind: isDirectory ? "directory" : kind(abs), size: st.size, mtime: st.mtime, mtimeMs: st.mtimeMs };
+      const entryKind = isDirectory ? "directory" : kind(abs);
+      return { child, name: e.name, isDirectory, kind: entryKind, title: entryKind === "markdown" ? markdownTitle(abs) : "", size: st.size, mtime: st.mtime, mtimeMs: st.mtimeMs };
     })
     .sort((a, b) => {
       const dirFirst = Number(b.isDirectory) - Number(a.isDirectory);
@@ -530,12 +601,14 @@ function createPublicShare(data = {}) {
   if (!rootId || !relPath) throw Object.assign(new Error("Missing rootId or path"), { status: 400 });
   const resolved = resolveSafe(rootId, relPath);
   const st = fs.statSync(resolved.abs);
-  if (!st.isFile()) throw Object.assign(new Error("Only files can be shared"), { status: 400 });
+  if (!st.isFile() && !st.isDirectory()) throw Object.assign(new Error("Only files and folders can be shared"), { status: 400 });
+  if (relContainsExcluded(resolved.rel.split(path.sep).join("/"))) throw Object.assign(new Error("Refusing to share an excluded internal path"), { status: 400 });
   const share = {
     token: shareToken(),
     rootId: resolved.root.id,
     path: resolved.rel,
-    title: String(data.title || path.basename(resolved.abs)),
+    type: st.isDirectory() ? "folder" : "file",
+    title: String(data.title || path.basename(resolved.abs) || resolved.root.label || resolved.root.id),
     createdAt: new Date().toISOString(),
     expiresAt: normalizeExpiresAt(data.expiresAt || data.expires || ""),
     enabled: data.enabled === false ? false : true,
@@ -553,8 +626,27 @@ function publicShareByToken(token) {
   if (share.expiresAt && Date.parse(share.expiresAt) <= Date.now()) throw Object.assign(new Error("Not found"), { status: 404 });
   const resolved = resolveSafe(share.rootId || share.root_id, share.path || share.rel_path);
   const st = fs.statSync(resolved.abs);
-  if (!st.isFile()) throw Object.assign(new Error("Not found"), { status: 404 });
-  return { share, resolved, st };
+  const isFolder = st.isDirectory();
+  if (!st.isFile() && !isFolder) throw Object.assign(new Error("Not found"), { status: 404 });
+  if (isFolder && share.type !== "folder") throw Object.assign(new Error("Not found"), { status: 404 });
+  return { share, resolved, st, isFolder };
+}
+
+function resolveShareSub(token, subRel = "") {
+  const entry = publicShareByToken(token);
+  const cleanSub = String(subRel || "").split(path.sep).join("/");
+  if (!entry.isFolder) {
+    if (cleanSub) throw Object.assign(new Error("Not found"), { status: 404 });
+    return { ...entry, sub: "", target: entry.resolved, targetStat: entry.st };
+  }
+  if (cleanSub.includes("\0") || relContainsExcluded(cleanSub)) throw Object.assign(new Error("Not found"), { status: 404 });
+  const base = entry.resolved.rel.split(path.sep).join("/");
+  const target = resolveSafe(entry.share.rootId || entry.share.root_id, base ? `${base}/${cleanSub}` : cleanSub);
+  const inside = path.relative(entry.resolved.abs, target.abs);
+  if (inside.startsWith("..") || path.isAbsolute(inside)) throw Object.assign(new Error("Not found"), { status: 404 });
+  const normalizedInside = inside.split(path.sep).join("/");
+  if (relContainsExcluded(normalizedInside)) throw Object.assign(new Error("Not found"), { status: 404 });
+  return { ...entry, sub: normalizedInside, target, targetStat: fs.statSync(target.abs) };
 }
 
 function disablePublicShare(token) {
@@ -597,7 +689,7 @@ function registerArtifact(absPath, opts = {}) {
   return item;
 }
 
-export { registry, registerArtifact, kind, reviewQueue, addReviewItem, markReviewItemReviewed, recentFiles, searchFiles, publicShares, createPublicShare, disablePublicShare, deletePublicShare };
+export { registry, registerArtifact, kind, reviewQueue, addReviewItem, markReviewItemReviewed, recentFiles, searchFiles, publicShares, createPublicShare, disablePublicShare, deletePublicShare, resolveShareSub };
 
 function send(res, status, body, type = "text/html; charset=utf-8", headers = {}) {
   res.writeHead(status, { "Content-Type": type, "X-Content-Type-Options": "nosniff", ...headers });
@@ -617,10 +709,10 @@ function shell(req, title, body, active = "") {
   <main><div class="status"><span>${config.setupRequired ? "Setup-only mode" : "Private local mode"}</span><span>Local: <code>${esc(local)}</code></span><span>Tailnet: <code>${esc(tailscaleNote())}</code></span></div>${body}</main></body></html>`;
 }
 
-function publicShell(title, body) {
+function publicShell(title, body, scope = "One file exposed by token") {
   return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(title)} · Artifact Gateway Share</title><link rel="stylesheet" href="/public/styles.css"></head><body class="share-shell">
   <header><a class="brand" href="/">Artifact Gateway <small>v${esc(config.version)}</small></a><nav><span class="badge">unlisted share</span></nav></header>
-  <main><div class="status"><span>Public unlisted link</span><span>One file exposed by token</span><span>No root or directory listing</span></div>${body}</main></body></html>`;
+  <main><div class="status"><span>Public unlisted link</span><span>${esc(scope)}</span><span>No private roots exposed</span></div>${body}</main></body></html>`;
 }
 
 function homepageBody() {
@@ -730,34 +822,86 @@ function shareRows(req, items) {
     const token = share.token || share.id;
     const active = share.enabled !== false && (!share.expiresAt || Date.parse(share.expiresAt) > Date.now());
     const url = shareUrl(req, token);
-    return `<article class="queue-item"><div><b>${esc(share.title || path.basename(share.path || ""))}</b><span>${active ? "active" : "inactive"} · ${esc(share.rootId || share.root_id || "")} · <code>${esc(share.path || share.rel_path || "")}</code></span><span>created ${esc(new Date(share.createdAt || share.created_at || "").toLocaleString())}${share.expiresAt ? ` · expires ${esc(new Date(share.expiresAt).toLocaleString())}` : ""}</span><code>${esc(url)}</code>${share.note ? `<p>${esc(share.note)}</p>` : ""}</div><div class="actions"><a href="/share/${encodeURIComponent(token)}">Open</a><form method="post" action="/api/shares/${encodeURIComponent(token)}/disable"><button>Disable</button></form><form method="post" action="/api/shares/${encodeURIComponent(token)}/delete"><button>Delete</button></form></div></article>`;
+    return `<article class="queue-item"><div><b>${esc(share.title || path.basename(share.path || ""))}</b><span>${active ? "active" : "inactive"} · ${share.type === "folder" ? "folder · " : ""}${esc(share.rootId || share.root_id || "")} · <code>${esc(share.path || share.rel_path || "")}</code></span><span>created ${esc(new Date(share.createdAt || share.created_at || "").toLocaleString())}${share.expiresAt ? ` · expires ${esc(new Date(share.expiresAt).toLocaleString())}` : ""}</span><code>${esc(url)}</code>${share.note ? `<p>${esc(share.note)}</p>` : ""}</div><div class="actions"><a href="/share/${encodeURIComponent(token)}">Open</a><form method="post" action="/api/shares/${encodeURIComponent(token)}/disable"><button>Disable</button></form><form method="post" action="/api/shares/${encodeURIComponent(token)}/delete"><button>Delete</button></form></div></article>`;
   }).join("") || `<p class="empty">No public shares yet.</p>`;
 }
 
-function publicSharePage(token) {
-  const { share, resolved: r, st } = publicShareByToken(token);
-  const k = kind(r.abs);
-  const type = contentType(r.abs);
-  const title = share.title || path.basename(r.abs);
-  const raw = `/share/${encodeURIComponent(token)}/raw`;
-  const download = `/share/${encodeURIComponent(token)}/download`;
+function shareMeta(share, st, k, type) {
   const created = share.createdAt || share.created_at ? new Date(share.createdAt || share.created_at).toLocaleString() : "";
   const expires = share.expiresAt ? new Date(share.expiresAt).toLocaleString() : "";
-  const meta = `<aside class="share-aside"><p class="eyebrow">Share Scope</p><p><span class="badge">unlisted</span></p><p class="muted">Anyone with this link can view this one artifact. Private gateway routes and relative file links are not exposed here.</p><dl class="meta"><div><dt>Kind</dt><dd>${esc(k)}</dd></div><div><dt>Size</dt><dd>${st.size.toLocaleString()} bytes</dd></div><div><dt>MIME</dt><dd>${esc(type)}</dd></div><div><dt>${expires ? "Expires" : "Created"}</dt><dd>${esc(expires || created || "active")}</dd></div></dl></aside>`;
-  const hero = (pageTitle) => `<section class="share-hero"><div class="share-title"><p class="eyebrow">Public Artifact</p><h1>${esc(pageTitle)}</h1>${share.note ? `<p>${esc(share.note)}</p>` : ""}<div class="actions"><a class="primary" href="${raw}">Raw</a><a href="${download}">Download</a></div></div>${meta}</section>`;
-  let preview = fallbackPreview(r.abs, st, k, type, path.basename(r.rel));
-  if (k === "markdown") {
-    const p = readPreview(r.abs);
+  const scopeCopy = share.type === "folder"
+    ? "Anyone with this link can browse this one shared folder. Files outside it, hidden internals, and private gateway routes stay closed."
+    : "Anyone with this link can view this one artifact. Private gateway routes and relative file links are not exposed here.";
+  return `<aside class="share-aside"><p class="eyebrow">Share Scope</p><p><span class="badge">unlisted ${share.type === "folder" ? "folder" : "file"}</span></p><p class="muted">${scopeCopy}</p><dl class="meta"><div><dt>Kind</dt><dd>${esc(k)}</dd></div><div><dt>Size</dt><dd>${st.size.toLocaleString()} bytes</dd></div><div><dt>MIME</dt><dd>${esc(type)}</dd></div><div><dt>${expires ? "Expires" : "Created"}</dt><dd>${esc(expires || created || "active")}</dd></div></dl></aside>`;
+}
+
+function shareCrumbs(token, share, sub) {
+  const rootLabel = share.title || path.basename(share.path || "") || "shared folder";
+  const segments = String(sub || "").split("/").filter(Boolean);
+  const crumbs = [`<a href="/share/${encodeURIComponent(token)}">${esc(rootLabel)}</a>`];
+  let acc = "";
+  for (const segment of segments) {
+    acc = acc ? `${acc}/${segment}` : segment;
+    crumbs.push(`<a href="${shareSubUrl(token, "browse", acc)}">${esc(segment)}</a>`);
+  }
+  return `<p class="crumb">${crumbs.join(" / ")}</p>`;
+}
+
+function folderShareDirBody(token, entry, url) {
+  const { share, target, sub } = entry;
+  const sort = url.searchParams.get("sort") || "name";
+  const order = url.searchParams.get("order") || "asc";
+  const entries = directoryEntries(target, sort, order, { publicShare: true });
+  const rows = entries.map((e) => {
+    const childSub = sub ? `${sub}/${e.name}` : e.name;
+    return `<a class="row" href="${shareSubUrl(token, "browse", childSub)}"><b>${e.title ? esc(e.title) : esc(e.name)}</b><span>${e.title ? `${esc(e.name)} · ` : ""}${esc(e.kind)} · ${e.size.toLocaleString()} bytes · ${esc(e.mtime.toLocaleString())}</span></a>`;
+  }).join("");
+  const parent = sub ? `<a class="row" href="${sub.includes("/") ? shareSubUrl(token, "browse", sub.split("/").slice(0, -1).join("/")) : `/share/${encodeURIComponent(token)}`}"><b>..</b><span>Up one folder</span></a>` : "";
+  const readmeName = findReadme(target.abs);
+  let readme = "";
+  if (readmeName && !isExcludedEntry(readmeName)) {
+    const readmeAbs = path.join(target.abs, readmeName);
+    const p = readPreview(readmeAbs);
     const fm = frontmatter(p.text);
-    const pageTitle = share.title || fm.data.title || path.basename(r.abs);
-    preview = `${tocMarkup(headings(fm.body))}<article class="markdown">${markdown(fm.body, r.root.id, r.rel, { publicShare: true })}</article><details><summary>Source</summary><pre>${esc(p.text)}</pre></details>`;
-    return publicShell(pageTitle, `${hero(pageTitle)}<section class="reading-frame">${preview}</section>`);
+    const fullRel = target.rel ? `${target.rel.split(path.sep).join("/")}/${readmeName}` : readmeName;
+    readme = `<section class="reading-frame"><p class="eyebrow">${esc(readmeName)}</p><article class="markdown">${markdown(fm.body, entry.resolved.root.id, fullRel, { folderShare: { token, base: entry.resolved.rel.split(path.sep).join("/") } })}</article></section>`;
+  }
+  const heading = sub ? sub.split("/").pop() : (share.title || path.basename(target.abs));
+  return `<section class="panel">${shareCrumbs(token, share, sub)}<h1>${esc(heading)}</h1>${sortControls(url, sort, order)}${parent}${rows || `<p class="empty">This shared folder is empty (or contains only excluded internal files).</p>`}</section>${readme}`;
+}
+
+function publicSharePage(token, subRel = "", url = new URL("http://localhost/")) {
+  const entry = resolveShareSub(token, subRel);
+  const { share, target, targetStat: st, sub, isFolder } = entry;
+  if (isFolder && st.isDirectory()) {
+    const pageTitle = sub ? `${sub.split("/").pop()} · ${share.title || ""}` : (share.title || path.basename(target.abs));
+    const hero = sub ? "" : `<section class="share-hero"><div class="share-title"><p class="eyebrow">Public Folder</p><h1>${esc(share.title || path.basename(target.abs))}</h1>${share.note ? `<p>${esc(share.note)}</p>` : ""}</div>${shareMeta(share, st, "folder", "directory")}</section>`;
+    return publicShell(pageTitle, `${hero}${folderShareDirBody(token, entry, url)}`, "One folder exposed by token");
+  }
+  const k = kind(target.abs);
+  const type = contentType(target.abs);
+  const title = sub ? path.basename(target.abs) : (share.title || path.basename(target.abs));
+  const raw = isFolder ? shareSubUrl(token, "raw", sub) : `/share/${encodeURIComponent(token)}/raw`;
+  const download = isFolder ? shareSubUrl(token, "download", sub) : `/share/${encodeURIComponent(token)}/download`;
+  const scope = isFolder ? "One folder exposed by token" : "One file exposed by token";
+  const crumbs = isFolder ? shareCrumbs(token, share, sub) : "";
+  const hero = (pageTitle) => `<section class="share-hero"><div class="share-title"><p class="eyebrow">${isFolder ? "Shared Folder File" : "Public Artifact"}</p>${crumbs}<h1>${esc(pageTitle)}</h1>${!sub && share.note ? `<p>${esc(share.note)}</p>` : ""}<div class="actions"><a class="primary" href="${raw}">Raw</a><a href="${download}">Download</a></div></div>${shareMeta(share, st, k, type)}</section>`;
+  let preview = fallbackPreview(target.abs, st, k, type, path.basename(target.rel));
+  if (k === "markdown") {
+    const p = readPreview(target.abs);
+    const fm = frontmatter(p.text);
+    const pageTitle = isFolder ? (fm.data.title || title) : (share.title || fm.data.title || title);
+    const mdOpts = isFolder
+      ? { folderShare: { token, base: entry.resolved.rel.split(path.sep).join("/") } }
+      : { publicShare: true };
+    preview = `${tocMarkup(headings(fm.body))}<article class="markdown">${markdown(fm.body, target.root.id, target.rel, mdOpts)}</article><details><summary>Source</summary><pre>${esc(p.text)}</pre></details>`;
+    return publicShell(pageTitle, `${hero(pageTitle)}<section class="reading-frame">${preview}</section>`, scope);
   }
   if (k === "html") preview = `<iframe sandbox src="${raw}"></iframe>`;
   else if (k === "image") preview = `<img class="preview" src="${raw}" alt="">`;
   else if (k === "pdf") preview = `<embed src="${raw}" type="application/pdf">`;
-  else if (k === "text") preview = `<pre>${esc(readPreview(r.abs).text)}</pre>`;
-  return publicShell(title, `${hero(title)}<section class="reading-frame">${preview}</section>`);
+  else if (k === "text") preview = `<pre>${esc(readPreview(target.abs).text)}</pre>`;
+  return publicShell(title, `${hero(title)}<section class="reading-frame">${preview}</section>`, scope);
 }
 
 async function body(req) {
@@ -780,18 +924,23 @@ async function handler(req, res) {
       return send(res, 200, fs.readFileSync(asset), contentType(asset));
     }
     if (config.setupRequired) return setupOnly(req, res, url);
-    if (req.method === "GET" && parts[0] === "share" && parts[1] && !parts[2]) {
-      return send(res, 200, publicSharePage(parts[1]));
-    }
-    if (req.method === "GET" && parts[0] === "share" && parts[1] && ["raw", "download"].includes(parts[2]) && !parts[3]) {
-      const { resolved: r, st } = publicShareByToken(parts[1]);
-      const type = contentType(r.abs);
-      const headers = {
-        ...(parts[2] === "download" ? { "Content-Disposition": attachmentHeader(r.abs) } : {}),
-        ...(["text/html; charset=utf-8", "image/svg+xml"].includes(type) ? { "Content-Security-Policy": "sandbox", "Referrer-Policy": "no-referrer" } : {})
-      };
-      res.writeHead(200, { "Content-Type": type, "Content-Length": st.size, "X-Content-Type-Options": "nosniff", ...headers });
-      return fs.createReadStream(r.abs).pipe(res);
+    if (req.method === "GET" && parts[0] === "share" && parts[1]) {
+      const token = parts[1];
+      const section = parts[2] || "";
+      if (!section) return send(res, 200, publicSharePage(token, "", url));
+      if (section === "browse") return send(res, 200, publicSharePage(token, parts.slice(3).join("/"), url));
+      if (["raw", "download"].includes(section)) {
+        const { target, targetStat: st } = resolveShareSub(token, parts.slice(3).join("/"));
+        if (!st.isFile()) return send(res, 404, "Not found", "text/plain");
+        const type = contentType(target.abs);
+        const headers = {
+          ...(section === "download" ? { "Content-Disposition": attachmentHeader(target.abs) } : {}),
+          ...(["text/html; charset=utf-8", "image/svg+xml"].includes(type) ? { "Content-Security-Policy": "sandbox", "Referrer-Policy": "no-referrer" } : {})
+        };
+        res.writeHead(200, { "Content-Type": type, "Content-Length": st.size, "X-Content-Type-Options": "nosniff", ...headers });
+        return fs.createReadStream(target.abs).pipe(res);
+      }
+      return send(res, 404, "Not found", "text/plain");
     }
     if (req.method === "GET" && url.pathname === "/api/recent") return send(res, 200, JSON.stringify(recentFiles(url.searchParams.get("root") || ""), null, 2), "application/json; charset=utf-8");
     if (req.method === "GET" && url.pathname === "/api/search") return send(res, 200, JSON.stringify(searchFiles(url.searchParams.get("q") || "", url.searchParams.get("root") || ""), null, 2), "application/json; charset=utf-8");
@@ -921,10 +1070,33 @@ async function handler(req, res) {
         const parent = r.rel ? `<a class="row" href="${fileUrl("root", rootId, parentPath)}${esc(currentParams)}"><b>..</b><span>Parent</span></a>` : "";
         const rows = directoryEntries(r, sort, order).map((e) => {
           const href = `${fileUrl("root", rootId, e.child)}${currentParams}`;
-          return `<a class="row" href="${href}"><b>${esc(e.name)}</b><span>${esc(e.kind)} · ${e.size.toLocaleString()} bytes · ${esc(e.mtime.toLocaleString())}</span></a>`;
+          return `<a class="row" href="${href}"><b>${e.title ? esc(e.title) : esc(e.name)}</b><span>${e.title ? `${esc(e.name)} · ` : ""}${esc(e.kind)} · ${e.size.toLocaleString()} bytes · ${esc(e.mtime.toLocaleString())}</span></a>`;
         }).join("");
-        const rootActions = `<div class="actions"><a href="/recent?root=${encodeURIComponent(rootId)}">Recent in root</a><a href="/search?root=${encodeURIComponent(rootId)}">Search in root</a></div>`;
-        return send(res, 200, shell(req, r.root.label, `<section class="panel"><p class="crumb">/${esc(rootId)}/${esc(r.rel)}</p><h1>${esc(r.rel || r.root.label)}</h1>${rootActions}${sortControls(url, sort, order)}${parent}${rows || `<p class="empty">Empty.</p>`}</section>`));
+        const relSegments = r.rel ? r.rel.split(path.sep) : [];
+        let crumbAcc = "";
+        const crumbs = [`<a href="${fileUrl("root", rootId)}">${esc(r.root.label || rootId)}</a>`]
+          .concat(relSegments.map((segment) => {
+            crumbAcc = crumbAcc ? `${crumbAcc}/${segment}` : segment;
+            return `<a href="${fileUrl("root", rootId, crumbAcc)}">${esc(segment)}</a>`;
+          }));
+        const crumbLine = `<p class="crumb">${crumbs.join(" / ")}</p>`;
+        const shareFolderForm = `<form method="post" action="/api/shares"><input type="hidden" name="root" value="${esc(rootId)}"><input type="hidden" name="path" value="${esc(r.rel || ".")}"><input type="hidden" name="title" value="${esc(r.rel ? path.basename(r.rel) : r.root.label || rootId)}"><button>Share folder unlisted</button></form>`;
+        const rootActions = `<div class="actions"><a href="/recent?root=${encodeURIComponent(rootId)}">Recent in root</a><a href="/search?root=${encodeURIComponent(rootId)}">Search in root</a>${shareFolderForm}</div>`;
+        let landing = "";
+        if (!r.rel) {
+          const files = walkRoot(r.root, { filesOnly: true, limit: WALK_LIMIT });
+          const latest = files.reduce((max, item) => Math.max(max, item.mtimeMs), 0);
+          landing = `<section class="hero"><div class="hero-copy"><p class="eyebrow">Mounted Folder</p><h1>${esc(r.root.label || rootId)}</h1><p>${esc(r.root.description || "Allowlisted folder exposed through the private gateway.")}</p><p class="muted"><code>${esc(r.root.path)}</code></p></div><aside class="terminal-card"><b>Folder facts</b><dl class="meta"><div><dt>Files</dt><dd>${files.length.toLocaleString()}${files.length >= WALK_LIMIT ? "+" : ""}</dd></div><div><dt>Last updated</dt><dd>${latest ? esc(new Date(latest).toLocaleString()) : "—"}</dd></div></dl></aside></section>`;
+        }
+        const readmeName = findReadme(r.abs);
+        let readme = "";
+        if (readmeName) {
+          const p = readPreview(path.join(r.abs, readmeName));
+          const fm = frontmatter(p.text);
+          const readmeRel = r.rel ? `${r.rel}/${readmeName}` : readmeName;
+          readme = `<section class="panel"><p class="eyebrow"><a href="${fileUrl("root", rootId, readmeRel)}">${esc(readmeName)}</a></p><article class="markdown">${markdown(fm.body, rootId, readmeRel)}</article></section>`;
+        }
+        return send(res, 200, shell(req, r.root.label, `${landing}<section class="panel">${crumbLine}<h1>${esc(r.rel ? path.basename(r.rel) : r.root.label)}</h1>${rootActions}${sortControls(url, sort, order)}${parent}${rows || `<p class="empty">This folder is empty. Drop Markdown or artifacts here and they appear immediately — no re-index step.</p>`}</section>${readme}`));
       }
       const k = kind(r.abs);
       const type = contentType(r.abs);
