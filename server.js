@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
+import crypto from "node:crypto";
 import { execFile } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import MarkdownIt from "markdown-it";
@@ -10,6 +11,7 @@ const DEFAULT_CONFIG_PATH = path.join(ROOT, "gateway.config.json");
 const REGISTRY_DIR = path.join(ROOT, ".gateway");
 const REGISTRY_PATH = path.join(REGISTRY_DIR, "artifacts.json");
 const REVIEW_QUEUE_PATH = path.join(REGISTRY_DIR, "review-queue.json");
+const PUBLIC_SHARES_PATH = path.join(REGISTRY_DIR, "public-shares.json");
 const PUBLIC_DIR = path.join(ROOT, "public");
 const WALK_LIMIT = 1200;
 const DEFAULT_VERSION = "0.1.0";
@@ -98,6 +100,15 @@ function reviewQueue() {
 function writeReviewQueue(items) {
   fs.mkdirSync(REGISTRY_DIR, { recursive: true, mode: 0o700 });
   fs.writeFileSync(REVIEW_QUEUE_PATH, `${JSON.stringify(items, null, 2)}\n`, { mode: 0o600 });
+}
+
+function publicShares() {
+  return readJsonFile(PUBLIC_SHARES_PATH, []);
+}
+
+function writePublicShares(items) {
+  fs.mkdirSync(REGISTRY_DIR, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(PUBLIC_SHARES_PATH, `${JSON.stringify(items, null, 2)}\n`, { mode: 0o600 });
 }
 
 function rootById(id) {
@@ -202,7 +213,9 @@ function isExternalOrAbsolute(target) {
 }
 
 function markdownRoute(target, env, prefix = "root") {
-  if (!target || isExternalOrAbsolute(target)) return target;
+  if (!target) return target;
+  if (env.publicShare) return /^(?:[a-z][a-z0-9+.-]*:|\/\/|#)/i.test(target) ? target : "#";
+  if (isExternalOrAbsolute(target)) return target;
   const { pathname, query, hash } = splitUrlRef(target);
   if (!pathname) return target;
   const base = env.rel ? path.posix.dirname(env.rel.split(path.sep).join("/")) : "";
@@ -232,8 +245,11 @@ md.renderer.rules.heading_open = (tokens, idx, options, env, self) => {
   return defaultHeadingOpen(tokens, idx, options, env, self);
 };
 
-function markdown(src, rootId, rel) {
-  return md.render(rewriteWikiLinks(src, rootId, rel), { rootId, rel });
+function markdown(src, rootId, rel, opts = {}) {
+  const body = opts.publicShare
+    ? String(src).replace(/\[\[([^\]\n]+)\]\]/g, (whole, inner) => esc(String(inner).split("|")[1] || String(inner).split("|")[0]))
+    : rewriteWikiLinks(src, rootId, rel);
+  return md.render(body, { rootId, rel, publicShare: Boolean(opts.publicShare) });
 }
 
 function slugify(value) {
@@ -497,6 +513,67 @@ function markReviewItemReviewed(id) {
   return item;
 }
 
+function shareToken() {
+  return crypto.randomBytes(32).toString("base64url");
+}
+
+function normalizeExpiresAt(value) {
+  if (!value) return "";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) throw Object.assign(new Error("Invalid expiration date"), { status: 400 });
+  return date.toISOString();
+}
+
+function createPublicShare(data = {}) {
+  const rootId = String(data.rootId || data.root_id || data.root || "");
+  const relPath = String(data.path || data.relPath || data.rel_path || "");
+  if (!rootId || !relPath) throw Object.assign(new Error("Missing rootId or path"), { status: 400 });
+  const resolved = resolveSafe(rootId, relPath);
+  const st = fs.statSync(resolved.abs);
+  if (!st.isFile()) throw Object.assign(new Error("Only files can be shared"), { status: 400 });
+  const share = {
+    token: shareToken(),
+    rootId: resolved.root.id,
+    path: resolved.rel,
+    title: String(data.title || path.basename(resolved.abs)),
+    createdAt: new Date().toISOString(),
+    expiresAt: normalizeExpiresAt(data.expiresAt || data.expires || ""),
+    enabled: data.enabled === false ? false : true,
+    note: String(data.note || data.description || "")
+  };
+  const items = publicShares();
+  items.unshift(share);
+  writePublicShares(items);
+  return share;
+}
+
+function publicShareByToken(token) {
+  const share = publicShares().find((item) => item.token === token || item.id === token);
+  if (!share || share.enabled === false) throw Object.assign(new Error("Not found"), { status: 404 });
+  if (share.expiresAt && Date.parse(share.expiresAt) <= Date.now()) throw Object.assign(new Error("Not found"), { status: 404 });
+  const resolved = resolveSafe(share.rootId || share.root_id, share.path || share.rel_path);
+  const st = fs.statSync(resolved.abs);
+  if (!st.isFile()) throw Object.assign(new Error("Not found"), { status: 404 });
+  return { share, resolved, st };
+}
+
+function disablePublicShare(token) {
+  const items = publicShares();
+  const share = items.find((item) => item.token === token || item.id === token);
+  if (!share) throw Object.assign(new Error("Share not found"), { status: 404 });
+  share.enabled = false;
+  writePublicShares(items);
+  return share;
+}
+
+function deletePublicShare(token) {
+  const items = publicShares();
+  const next = items.filter((item) => item.token !== token && item.id !== token);
+  if (next.length === items.length) throw Object.assign(new Error("Share not found"), { status: 404 });
+  writePublicShares(next);
+  return { token, deleted: true };
+}
+
 function registerArtifact(absPath, opts = {}) {
   const match = findRootFor(absPath);
   if (!match) throw new Error(`Path is not under an allowlisted root: ${absPath}`);
@@ -520,7 +597,7 @@ function registerArtifact(absPath, opts = {}) {
   return item;
 }
 
-export { registry, registerArtifact, kind, reviewQueue, addReviewItem, markReviewItemReviewed, recentFiles, searchFiles };
+export { registry, registerArtifact, kind, reviewQueue, addReviewItem, markReviewItemReviewed, recentFiles, searchFiles, publicShares, createPublicShare, disablePublicShare, deletePublicShare };
 
 function send(res, status, body, type = "text/html; charset=utf-8", headers = {}) {
   res.writeHead(status, { "Content-Type": type, "X-Content-Type-Options": "nosniff", ...headers });
@@ -534,10 +611,16 @@ function tailscaleNote() {
 function shell(req, title, body, active = "") {
   const local = `http://${req.headers.host || `127.0.0.1:${config.port}`}`;
   const setupLink = `<a class="${active === "/setup" ? "on" : ""}" href="/setup">Setup</a>`;
-  const appLinks = config.setupRequired ? "" : `<a class="${active === "/" ? "on" : ""}" href="/">Roots</a><a class="${active === "/recent" ? "on" : ""}" href="/recent">Recent</a><a class="${active === "/search" ? "on" : ""}" href="/search">Search</a><a class="${active === "/review" ? "on" : ""}" href="/review">Review</a><a class="${active === "/artifacts" ? "on" : ""}" href="/artifacts">Artifacts</a>`;
+  const appLinks = config.setupRequired ? "" : `<a class="${active === "/" ? "on" : ""}" href="/">Roots</a><a class="${active === "/recent" ? "on" : ""}" href="/recent">Recent</a><a class="${active === "/search" ? "on" : ""}" href="/search">Search</a><a class="${active === "/review" ? "on" : ""}" href="/review">Review</a><a class="${active === "/artifacts" ? "on" : ""}" href="/artifacts">Artifacts</a><a class="${active === "/shares" ? "on" : ""}" href="/shares">Shares</a>`;
   return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(title)} · Artifact Gateway</title><link rel="stylesheet" href="/public/styles.css"></head><body>
   <header><a class="brand" href="/">Artifact Gateway <small>v${esc(config.version)}</small></a><nav>${appLinks}${setupLink}<a class="${active === "/about" ? "on" : ""}" href="/about">About</a><a href="/help">Help</a></nav></header>
   <main><div class="status"><span>Private local mode</span><span>Local: <code>${esc(local)}</code></span><span>Tailscale: <code>${esc(tailscaleNote())}</code></span></div>${body}</main></body></html>`;
+}
+
+function publicShell(title, body) {
+  return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(title)} · Artifact Gateway Share</title><link rel="stylesheet" href="/public/styles.css"></head><body>
+  <header><a class="brand" href="/">Artifact Gateway <small>v${esc(config.version)}</small></a><nav><span class="badge">unlisted share</span></nav></header>
+  <main><div class="status"><span>Public unlisted link</span><span>Only this artifact is exposed</span><span>No directory listing</span></div>${body}</main></body></html>`;
 }
 
 function homepageBody() {
@@ -630,6 +713,42 @@ function reviewRows(items) {
   }).join("") || `<p class="empty">No review items match this filter.</p>`;
 }
 
+function shareUrl(req, token) {
+  const host = req.headers.host || `127.0.0.1:${config.port}`;
+  return `http://${host}/share/${encodeURIComponent(token)}`;
+}
+
+function shareRows(req, items) {
+  return items.map((share) => {
+    const token = share.token || share.id;
+    const active = share.enabled !== false && (!share.expiresAt || Date.parse(share.expiresAt) > Date.now());
+    const url = shareUrl(req, token);
+    return `<article class="queue-item"><div><b>${esc(share.title || path.basename(share.path || ""))}</b><span>${active ? "active" : "inactive"} · ${esc(share.rootId || share.root_id || "")} · <code>${esc(share.path || share.rel_path || "")}</code></span><span>created ${esc(new Date(share.createdAt || share.created_at || "").toLocaleString())}${share.expiresAt ? ` · expires ${esc(new Date(share.expiresAt).toLocaleString())}` : ""}</span><code>${esc(url)}</code>${share.note ? `<p>${esc(share.note)}</p>` : ""}</div><div class="actions"><a href="/share/${encodeURIComponent(token)}">Open</a><form method="post" action="/api/shares/${encodeURIComponent(token)}/disable"><button>Disable</button></form><form method="post" action="/api/shares/${encodeURIComponent(token)}/delete"><button>Delete</button></form></div></article>`;
+  }).join("") || `<p class="empty">No public shares yet.</p>`;
+}
+
+function publicSharePage(token) {
+  const { share, resolved: r, st } = publicShareByToken(token);
+  const k = kind(r.abs);
+  const type = contentType(r.abs);
+  const title = share.title || path.basename(r.abs);
+  const raw = `/share/${encodeURIComponent(token)}/raw`;
+  const download = `/share/${encodeURIComponent(token)}/download`;
+  let preview = fallbackPreview(r.abs, st, k, type, path.basename(r.rel));
+  if (k === "markdown") {
+    const p = readPreview(r.abs);
+    const fm = frontmatter(p.text);
+    const pageTitle = share.title || fm.data.title || path.basename(r.abs);
+    preview = `${tocMarkup(headings(fm.body))}<article class="markdown">${markdown(fm.body, r.root.id, r.rel, { publicShare: true })}</article><details><summary>Source</summary><pre>${esc(p.text)}</pre></details>`;
+    return publicShell(pageTitle, `<section class="panel"><p class="eyebrow">Unlisted Artifact</p><h1>${esc(pageTitle)}</h1><p class="muted">Anyone with this unlisted link can view this one shared file. Relative Markdown file links are disabled on public share pages.</p>${share.note ? `<p>${esc(share.note)}</p>` : ""}<p>${esc(k)} · ${esc(type)} · ${st.size.toLocaleString()} bytes</p><div class="actions"><a href="${raw}">Raw</a><a href="${download}">Download</a></div>${preview}</section>`);
+  }
+  if (k === "html") preview = `<iframe sandbox src="${raw}"></iframe>`;
+  else if (k === "image") preview = `<img class="preview" src="${raw}" alt="">`;
+  else if (k === "pdf") preview = `<embed src="${raw}" type="application/pdf">`;
+  else if (k === "text") preview = `<pre>${esc(readPreview(r.abs).text)}</pre>`;
+  return publicShell(title, `<section class="panel"><p class="eyebrow">Unlisted Artifact</p><h1>${esc(title)}</h1><p class="muted">Anyone with this unlisted link can view this one shared file. Directory browsing and private gateway routes are not exposed by this page.</p>${share.note ? `<p>${esc(share.note)}</p>` : ""}<p>${esc(k)} · ${esc(type)} · ${st.size.toLocaleString()} bytes</p><div class="actions"><a href="${raw}">Raw</a><a href="${download}">Download</a></div>${preview}</section>`);
+}
+
 async function body(req) {
   const chunks = [];
   for await (const c of req) chunks.push(c);
@@ -650,8 +769,40 @@ async function handler(req, res) {
       return send(res, 200, fs.readFileSync(asset), contentType(asset));
     }
     if (config.setupRequired) return setupOnly(req, res, url);
+    if (req.method === "GET" && parts[0] === "share" && parts[1] && !parts[2]) {
+      return send(res, 200, publicSharePage(parts[1]));
+    }
+    if (req.method === "GET" && parts[0] === "share" && parts[1] && ["raw", "download"].includes(parts[2]) && !parts[3]) {
+      const { resolved: r, st } = publicShareByToken(parts[1]);
+      const type = contentType(r.abs);
+      const headers = {
+        ...(parts[2] === "download" ? { "Content-Disposition": attachmentHeader(r.abs) } : {}),
+        ...(["text/html; charset=utf-8", "image/svg+xml"].includes(type) ? { "Content-Security-Policy": "sandbox", "Referrer-Policy": "no-referrer" } : {})
+      };
+      res.writeHead(200, { "Content-Type": type, "Content-Length": st.size, "X-Content-Type-Options": "nosniff", ...headers });
+      return fs.createReadStream(r.abs).pipe(res);
+    }
     if (req.method === "GET" && url.pathname === "/api/recent") return send(res, 200, JSON.stringify(recentFiles(url.searchParams.get("root") || ""), null, 2), "application/json; charset=utf-8");
     if (req.method === "GET" && url.pathname === "/api/search") return send(res, 200, JSON.stringify(searchFiles(url.searchParams.get("q") || "", url.searchParams.get("root") || ""), null, 2), "application/json; charset=utf-8");
+    if (req.method === "GET" && url.pathname === "/api/shares") return send(res, 200, JSON.stringify(publicShares(), null, 2), "application/json; charset=utf-8");
+    if (req.method === "POST" && url.pathname === "/api/shares") {
+      const share = createPublicShare(await body(req));
+      if ((req.headers.accept || "").includes("json")) return send(res, 201, JSON.stringify(share, null, 2), "application/json; charset=utf-8");
+      res.writeHead(303, { Location: "/shares" });
+      return res.end();
+    }
+    if (req.method === "POST" && parts[0] === "api" && parts[1] === "shares" && parts[3] === "disable") {
+      const share = disablePublicShare(parts[2]);
+      if ((req.headers.accept || "").includes("json")) return send(res, 200, JSON.stringify(share, null, 2), "application/json; charset=utf-8");
+      res.writeHead(303, { Location: "/shares" });
+      return res.end();
+    }
+    if (req.method === "POST" && parts[0] === "api" && parts[1] === "shares" && parts[3] === "delete") {
+      const result = deletePublicShare(parts[2]);
+      if ((req.headers.accept || "").includes("json")) return send(res, 200, JSON.stringify(result, null, 2), "application/json; charset=utf-8");
+      res.writeHead(303, { Location: "/shares" });
+      return res.end();
+    }
     if (req.method === "GET" && url.pathname === "/api/review") {
       const status = url.searchParams.get("status") || "";
       const source = url.searchParams.get("source_app") || "";
@@ -726,6 +877,11 @@ async function handler(req, res) {
       const rows = registry().map(artifactRow).join("") || `<p class="empty">No registered artifacts yet.</p>`;
       return send(res, 200, shell(req, "Artifacts", `<section class="panel"><h1>Registered Artifacts</h1>${rows}</section>`, "/artifacts"));
     }
+    if (req.method === "GET" && url.pathname === "/shares") {
+      const rows = shareRows(req, publicShares());
+      const form = `<form class="toolbar" method="post" action="/api/shares"><label>Root <select name="root">${rootOptions("")}</select></label><input name="path" placeholder="relative/path.md"><input name="title" placeholder="Title"><input name="expires" placeholder="Expires YYYY-MM-DD"><input name="note" placeholder="Note"><button>Share unlisted</button></form>`;
+      return send(res, 200, shell(req, "Public Shares", `<section class="panel"><h1>Unlisted Public Shares</h1><p class="muted">Shares expose only one file by unguessable token. Manage this page only through the private gateway, not the public tunnel.</p>${form}${rows}</section>`, "/shares"));
+    }
     if (req.method === "GET" && url.pathname === "/help") {
       return send(res, 200, shell(req, "Help", `<section class="panel"><h1>Help</h1><p>Start: <code>npm start</code></p><p>Tailscale: <code>${esc(tailscaleNote())}</code></p><p>Only paths under <code>gateway.config.json</code> roots are served.</p></section>`));
     }
@@ -766,12 +922,12 @@ async function handler(req, res) {
         const fm = frontmatter(p.text);
         const pageTitle = fm.data.title || path.basename(r.abs);
         preview = `${tocMarkup(headings(fm.body))}<article class="markdown">${markdown(fm.body, rootId, r.rel)}</article><details><summary>Source</summary><pre>${esc(p.text)}</pre></details>`;
-        return send(res, 200, shell(req, pageTitle, `<section class="panel"><p class="crumb">/${esc(rootId)}/${esc(r.rel)}</p><h1>${esc(pageTitle)}</h1><p>${esc(k)} · ${esc(type)} · ${st.size.toLocaleString()} bytes</p><div class="actions"><a href="${raw}">Raw</a><a href="${download}">Download</a><form method="post" action="/api/register"><input type="hidden" name="path" value="${esc(r.abs)}"><input type="hidden" name="title" value="${esc(pageTitle)}"><button>Register</button></form></div>${preview}</section>`));
+        return send(res, 200, shell(req, pageTitle, `<section class="panel"><p class="crumb">/${esc(rootId)}/${esc(r.rel)}</p><h1>${esc(pageTitle)}</h1><p>${esc(k)} · ${esc(type)} · ${st.size.toLocaleString()} bytes</p><div class="actions"><a href="${raw}">Raw</a><a href="${download}">Download</a><form method="post" action="/api/register"><input type="hidden" name="path" value="${esc(r.abs)}"><input type="hidden" name="title" value="${esc(pageTitle)}"><button>Register</button></form><form method="post" action="/api/shares"><input type="hidden" name="root" value="${esc(rootId)}"><input type="hidden" name="path" value="${esc(r.rel)}"><input type="hidden" name="title" value="${esc(pageTitle)}"><button>Share unlisted</button></form></div>${preview}</section>`));
       } else if (k === "html") preview = `<iframe sandbox src="${fileUrl("isolated", rootId, r.rel)}"></iframe>`;
       else if (k === "image") preview = `<img class="preview" src="${raw}" alt="">`;
       else if (k === "pdf") preview = `<embed src="${raw}" type="application/pdf">`;
       else if (k === "text") preview = `<pre>${esc(readPreview(r.abs).text)}</pre>`;
-      return send(res, 200, shell(req, path.basename(r.abs), `<section class="panel"><p class="crumb">/${esc(rootId)}/${esc(r.rel)}</p><h1>${esc(path.basename(r.abs))}</h1><p>${esc(k)} · ${esc(type)} · ${st.size.toLocaleString()} bytes</p><div class="actions"><a href="${raw}">Raw</a><a href="${download}">Download</a><form method="post" action="/api/register"><input type="hidden" name="path" value="${esc(r.abs)}"><input type="hidden" name="title" value="${esc(path.basename(r.abs))}"><button>Register</button></form></div>${preview}</section>`));
+      return send(res, 200, shell(req, path.basename(r.abs), `<section class="panel"><p class="crumb">/${esc(rootId)}/${esc(r.rel)}</p><h1>${esc(path.basename(r.abs))}</h1><p>${esc(k)} · ${esc(type)} · ${st.size.toLocaleString()} bytes</p><div class="actions"><a href="${raw}">Raw</a><a href="${download}">Download</a><form method="post" action="/api/register"><input type="hidden" name="path" value="${esc(r.abs)}"><input type="hidden" name="title" value="${esc(path.basename(r.abs))}"><button>Register</button></form><form method="post" action="/api/shares"><input type="hidden" name="root" value="${esc(rootId)}"><input type="hidden" name="path" value="${esc(r.rel)}"><input type="hidden" name="title" value="${esc(path.basename(r.abs))}"><button>Share unlisted</button></form></div>${preview}</section>`));
     }
     return send(res, 404, "Not found", "text/plain");
   } catch (err) {

@@ -51,6 +51,8 @@ async function waitFor(path, targetPort) {
 }
 
 async function main() {
+  const sharesPath = path.join(process.cwd(), ".gateway", "public-shares.json");
+  const previousShares = fs.existsSync(sharesPath) ? fs.readFileSync(sharesPath, "utf8") : "";
   const smokeHome = fs.mkdtempSync(path.join(os.tmpdir(), "artifact-gateway-home-"));
   const wikiRoot = path.join(smokeHome, "llmwiki");
   const nestedDir = path.join(wikiRoot, "notes");
@@ -84,10 +86,12 @@ async function main() {
   let setupHome;
   let setupBlocked;
   let setupApiBlocked;
+  let setupShareBlocked;
   try {
     setupHome = await waitFor("/setup", setupPort);
     setupBlocked = await get("/root/llmwiki", setupPort);
     setupApiBlocked = await get("/api/review", setupPort);
+    setupShareBlocked = await get("/share/not-a-token", setupPort);
   } finally {
     setupServer.kill();
   }
@@ -107,7 +111,7 @@ async function main() {
   process.env.HOME = smokeHome;
   process.env.GATEWAY_CONFIG = configPath;
   process.env.PORT = String(port);
-  const { server, config } = await import("../server.js");
+  const { createPublicShare, disablePublicShare, publicShares, server, config } = await import("../server.js");
   activeServer = server;
   const root = config.roots.find((candidate) => candidate.exists);
   if (!root) throw new Error("No allowlisted roots are available for smoke checks");
@@ -124,6 +128,8 @@ async function main() {
     "[[Linked|Wiki label]]",
     "",
     "[Relative note](../notes/linked.md)",
+    "",
+    "[Private root](/root/llmwiki/private.md)",
     "",
     "![Relative image](../notes/image.png)",
     "",
@@ -162,6 +168,29 @@ async function main() {
   const binary = await get(`/root/${encodeURIComponent(root.id)}/${routeRel(root.realPath, binaryFile)}`);
   const rawText = await get(`/raw/${encodeURIComponent(root.id)}/${routeRel(root.realPath, textFile)}`);
   const download = await get(`/download/${encodeURIComponent(root.id)}/${routeRel(root.realPath, textFile)}`);
+  const createdShare = await post("/api/shares", {
+    root: root.id,
+    path: path.relative(root.realPath, tempFile),
+    title: "Smoke Share",
+    note: "Share note"
+  });
+  const share = JSON.parse(createdShare.body);
+  const shareList = await get("/api/shares");
+  const sharePage = await get(`/share/${share.token}`);
+  const shareRaw = await get(`/share/${share.token}/raw`);
+  const shareDownload = await get(`/share/${share.token}/download`);
+  const invalidShare = await get("/share/not-a-real-token");
+  const disabledShare = createPublicShare({ root: root.id, path: path.relative(root.realPath, tempFile), title: "Disabled Smoke Share" });
+  disablePublicShare(disabledShare.token);
+  const disabledSharePage = await get(`/share/${disabledShare.token}`);
+  const expiredShare = createPublicShare({ root: root.id, path: path.relative(root.realPath, tempFile), title: "Expired Smoke Share", expires: "2000-01-01" });
+  const expiredSharePage = await get(`/share/${expiredShare.token}`);
+  let traversalShareBlocked = false;
+  try {
+    createPublicShare({ root: root.id, path: "../../../../etc/passwd", title: "Traversal Smoke Share" });
+  } catch {
+    traversalShareBlocked = true;
+  }
   const createdReview = await post("/api/review", {
     title: "Smoke review item",
     url: "https://example.com/review",
@@ -182,6 +211,7 @@ async function main() {
     ["setup route explains init", setupHome.status === 200 && setupHome.body.includes("Setup mode does not expose files") && setupHome.body.includes("npm run gateway -- init --root ~/llmwiki")],
     ["setup mode blocks file routes", setupBlocked.status === 404 && setupBlocked.body.includes("Setup required")],
     ["setup mode blocks app APIs", setupApiBlocked.status === 503 && JSON.parse(setupApiBlocked.body).setupRequired === true],
+    ["setup mode blocks share routes", setupShareBlocked.status === 404],
     ["cli init writes narrow config", initResult.status === 0 && fs.existsSync(initConfigPath) && JSON.parse(fs.readFileSync(initConfigPath, "utf8")).roots[0].path === "~/llmwiki"],
     ["cli init refuses broad root", broadRoot.status !== 0 && broadRoot.stderr.includes("Refusing to configure a broad root")],
     ["GATEWAY_CONFIG loaded", config.configPath === configPath],
@@ -207,6 +237,16 @@ async function main() {
     ["binary root route renders html hex preview", binary.status === 200 && binary.headers["content-type"].includes("text/html") && binary.body.includes("hex/ascii preview") && binary.body.includes("00000000")],
     ["raw route is not forced attachment", rawText.status === 200 && !rawText.headers["content-disposition"] && rawText.body.includes("Plain text should render inline")],
     ["download route is attachment", download.status === 200 && String(download.headers["content-disposition"] || "").startsWith("attachment;") && download.body.includes("Plain text should render inline")],
+    ["share create API", createdShare.status === 201 && share.title === "Smoke Share" && share.rootId === root.id && share.token.length >= 32],
+    ["share list API", shareList.status === 200 && JSON.parse(shareList.body).some((item) => item.token === share.token)],
+    ["share registry", publicShares().some((item) => item.token === share.token && item.path === path.relative(root.realPath, tempFile))],
+    ["share page", sharePage.status === 200 && sharePage.body.includes("Smoke Share") && sharePage.body.includes("Public unlisted link") && !sharePage.body.includes('href="/root/') && !sharePage.body.includes('src="/raw/')],
+    ["share raw", shareRaw.status === 200 && shareRaw.body.includes("# Smoke Report")],
+    ["share download", shareDownload.status === 200 && String(shareDownload.headers["content-disposition"] || "").startsWith("attachment;")],
+    ["invalid share 404", invalidShare.status === 404],
+    ["disabled share 404", disabledSharePage.status === 404],
+    ["expired share 404", expiredSharePage.status === 404],
+    ["share traversal blocked", traversalShareBlocked],
     ["review enqueue API", createdReview.status === 201 && reviewItem.title === "Smoke review item" && reviewItem.source_app === "omnara"],
     ["review list API", reviewList.status === 200 && JSON.parse(reviewList.body).some((item) => item.id === reviewItem.id && item.status === "pending")],
     ["review page renders", reviewPage.status === 200 && reviewPage.body.includes("Review Queue") && reviewPage.body.includes("Smoke review item") && reviewPage.body.includes("chat:chat-smoke")],
@@ -221,6 +261,8 @@ async function main() {
   fs.rmSync(tempDir, { recursive: true, force: true });
   fs.rmSync(initHome, { recursive: true, force: true });
   fs.rmSync(smokeHome, { recursive: true, force: true });
+  if (previousShares) fs.writeFileSync(sharesPath, previousShares, { mode: 0o600 });
+  else fs.rmSync(sharesPath, { force: true });
 }
 
 main()

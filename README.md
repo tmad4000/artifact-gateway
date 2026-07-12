@@ -13,7 +13,7 @@ Version: `v0.1.0`
 - Phone, Omnara, Paseo, and local-agent workflows that need a small review queue.
 - Tailnet users who want private device-to-device access instead of uploading work to a hosted SaaS.
 
-Artifact Gateway is not a public hosting layer. By default it binds to `127.0.0.1`, has no public internet exposure, and serves only configured roots.
+Artifact Gateway is not a broad public hosting layer. By default it binds to `127.0.0.1`, has no public internet exposure, and serves only configured roots. Public access, when configured separately, should be limited to homepage/setup/help/static routes plus explicit unlisted `/share/*` artifact URLs.
 
 ## Quick Start
 
@@ -54,7 +54,7 @@ Then open:
 https://<machine>.<tailnet>.ts.net:9476/
 ```
 
-Do not use Tailscale Funnel or another public tunnel unless you have done a separate hardening pass. Anyone who can access the served URL can read files under the configured roots.
+Do not expose private app routes such as `/root/*`, `/raw/*`, `/download/*`, `/api/*`, `/review`, `/recent`, `/search`, `/artifacts`, or `/shares` through a public tunnel. Anyone who can access those private routes can read files under the configured roots.
 
 ## Setup Details
 
@@ -126,6 +126,49 @@ npm run gateway -- list
 
 Registry fields: `title`, `path`, `root_id`, `rel_path`, `kind`, `created_at`, `tags`, `source_project`, `source_task`, `source_agent`, `notes`.
 
+## Unlisted Public Shares
+
+Unlisted shares are recorded separately in `.gateway/public-shares.json`. Each share exposes exactly one file under an allowlisted root through a high-entropy token URL:
+
+```text
+https://artifact-gateway.jacobcole.net/share/<token>
+https://artifact-gateway.jacobcole.net/share/<token>/raw
+https://artifact-gateway.jacobcole.net/share/<token>/download
+```
+
+Create and manage shares from the private local or tailnet gateway:
+
+```bash
+npm run gateway -- share create --root llmwiki --path reports/demo.md --title "Demo report"
+npm run gateway -- share create --root llmwiki --path reports/demo.md --title "Demo report" --expires 2026-08-01 --note "Unlisted captain preview"
+npm run gateway -- share list
+npm run gateway -- share disable <token>
+npm run gateway -- share delete <token>
+```
+
+The file detail page also has a `Share unlisted` action, and `/shares` lists current shares with open, disable, and delete controls. Keep `/shares` and `/api/shares*` private.
+
+Share safety:
+
+- Shares only resolve files inside configured allowlisted roots.
+- Directories cannot be shared, and public routes never list directories.
+- Disabled, deleted, expired, missing, or moved-outside-root shares return 404.
+- Public share pages do not reveal local absolute paths.
+- Markdown shares render with raw HTML disabled. Relative Markdown file and image links are disabled on the public share page instead of being rewritten to private gateway routes.
+
+Public Cloudflare Tunnel ingress should permit only:
+
+```text
+/
+/about
+/setup
+/help
+/public/*
+/share/*
+```
+
+Do not permit `/root/*`, `/raw/*`, `/download/*`, `/isolated/*`, `/api/*`, `/review`, `/recent`, `/search`, `/artifacts`, or `/shares` on the public hostname.
+
 ## Review Queue API
 
 Review items are recorded in `.gateway/review-queue.json`.
@@ -178,6 +221,7 @@ npm run gateway -- review done <id>
 - Path traversal is rejected after realpath resolution.
 - Files outside allowlisted roots cannot be browsed, previewed, downloaded, or registered.
 - The app writes only to `.gateway/artifacts.json` and `.gateway/review-queue.json`.
+- Unlisted public share metadata is isolated in `.gateway/public-shares.json`.
 - Localhost bind by default.
 - Tailscale Serve is optional private transport; public internet publishing is a separate project.
 
