@@ -22,6 +22,18 @@ Optional private device access:
 tailscale serve --bg --https=9476 http://127.0.0.1:9476
 ```
 
+## Folder Shares (agent quick reference)
+
+```bash
+# create an unlisted folder share (path may be a subfolder or "." for the whole root)
+npm run gateway -- share create --root <rootId> --path <subfolder> --title "Title"
+# or over the private API
+curl -s -X POST http://127.0.0.1:9476/api/shares -H 'content-type: application/json' -H 'accept: application/json' \
+  -d '{"root":"<rootId>","path":"<subfolder>","title":"Title"}'
+```
+
+Public folder-share routes: `/share/<token>` (landing), `/share/<token>/browse/<sub>`, `/share/<token>/raw/<sub>`, `/share/<token>/download/<sub>`. Folder shares hide dotfiles, `.git`, `.gateway`, `node_modules`, and key/cert files on both listing and fetch, and are bounded to the shared folder after realpath resolution.
+
 ## Boundaries
 
 - Keep this project standalone and local-only unless explicitly asked to publish it.
@@ -32,4 +44,4 @@ tailscale serve --bg --https=9476 http://127.0.0.1:9476
 
 ## UI Direction
 
-Quiet operational tool: dense, phone-friendly, root list first, recent artifacts, quick registration commands, visible privacy status, and visible `v0.1.0`.
+Quiet operational tool: dense, phone-friendly, root list first, recent artifacts, quick registration commands, visible privacy status, and visible `v0.2.0`.

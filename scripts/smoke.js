@@ -152,6 +152,9 @@ async function main() {
   fs.writeFileSync(noExtFile, "No extension, but clearly UTF-8 text.\n");
   const binaryFile = path.join(tempDir, "artifact.bin");
   fs.writeFileSync(binaryFile, Buffer.from([0x00, 0x01, 0x02, 0x48, 0x65, 0x6c, 0x6c, 0x6f, 0xff]));
+  fs.writeFileSync(path.join(tempDir, "README.md"), "# Folder Readme\n\nWelcome to the smoke folder. See [[Zulu]].\n");
+  fs.writeFileSync(path.join(tempDir, ".hidden-secret"), "should never be public\n");
+  fs.mkdirSync(path.join(wikiRoot, ".private-internal"), { recursive: true });
 
   await new Promise((resolve) => server.listen(port, "127.0.0.1", resolve));
   const health = await get("/api/health");
@@ -191,6 +194,25 @@ async function main() {
   } catch {
     traversalShareBlocked = true;
   }
+  const tempDirRel = path.relative(root.realPath, tempDir).split(path.sep).join("/");
+  const createdFolderShare = await post("/api/shares", { root: root.id, path: tempDirRel, title: "Smoke Folder", note: "Folder note" });
+  const folderShare = JSON.parse(createdFolderShare.body);
+  const folderLanding = await get(`/share/${folderShare.token}`);
+  const folderNestedMd = await get(`/share/${folderShare.token}/browse/fenced-code.md`);
+  const folderNestedRaw = await get(`/share/${folderShare.token}/raw/captain.txt`);
+  const folderTraversal = await get(`/share/${folderShare.token}/browse/%2e%2e/%2e%2e/etc/passwd`);
+  const folderHiddenFetch = await get(`/share/${folderShare.token}/browse/.hidden-secret`);
+  const disabledFolderShare = createPublicShare({ root: root.id, path: tempDirRel, title: "Disabled Folder" });
+  disablePublicShare(disabledFolderShare.token);
+  const disabledFolderPage = await get(`/share/${disabledFolderShare.token}`);
+  let excludedFolderShareBlocked = false;
+  try {
+    createPublicShare({ root: root.id, path: ".private-internal", title: "Excluded Folder Share" });
+  } catch {
+    excludedFolderShareBlocked = true;
+  }
+  const privateFolderPage = await get(`/root/${encodeURIComponent(root.id)}/${routeRel(root.realPath, tempDir)}`);
+  const privateRootLanding = await get(`/root/${encodeURIComponent(root.id)}`);
   const createdReview = await post("/api/review", {
     title: "Smoke review item",
     url: "https://example.com/review",
@@ -247,6 +269,17 @@ async function main() {
     ["disabled share 404", disabledSharePage.status === 404],
     ["expired share 404", expiredSharePage.status === 404],
     ["share traversal blocked", traversalShareBlocked],
+    ["folder share create API", createdFolderShare.status === 201 && folderShare.type === "folder" && folderShare.token.length >= 32],
+    ["folder share landing browses", folderLanding.status === 200 && folderLanding.body.includes("Smoke Folder") && folderLanding.body.includes("captain.txt") && folderLanding.body.includes("Folder Readme") && !folderLanding.body.includes('href="/root/')],
+    ["folder share hides excluded entries", folderLanding.status === 200 && !folderLanding.body.includes(".hidden-secret")],
+    ["folder share nested markdown view", folderNestedMd.status === 200 && folderNestedMd.body.includes("Captain Smoke Report") && folderNestedMd.body.includes(`/share/${folderShare.token}/`) && !folderNestedMd.body.includes('href="/root/') && !folderNestedMd.body.includes('src="/raw/')],
+    ["folder share nested raw", folderNestedRaw.status === 200 && folderNestedRaw.body.includes("Plain text should render inline")],
+    ["folder share traversal blocked", folderTraversal.status >= 400],
+    ["folder share excluded fetch 404", folderHiddenFetch.status === 404],
+    ["disabled folder share 404", disabledFolderPage.status === 404],
+    ["excluded folder share creation refused", excludedFolderShareBlocked],
+    ["private folder page has share + breadcrumbs", privateFolderPage.status === 200 && privateFolderPage.body.includes("Share folder unlisted") && privateFolderPage.body.includes('class="crumb"') && privateFolderPage.body.includes("Folder Readme")],
+    ["private root landing shows folder facts", privateRootLanding.status === 200 && privateRootLanding.body.includes("Folder facts") && privateRootLanding.body.includes("Mounted Folder")],
     ["review enqueue API", createdReview.status === 201 && reviewItem.title === "Smoke review item" && reviewItem.source_app === "omnara"],
     ["review list API", reviewList.status === 200 && JSON.parse(reviewList.body).some((item) => item.id === reviewItem.id && item.status === "pending")],
     ["review page renders", reviewPage.status === 200 && reviewPage.body.includes("Review Queue") && reviewPage.body.includes("Smoke review item") && reviewPage.body.includes("chat:chat-smoke")],
