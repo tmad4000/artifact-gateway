@@ -104,9 +104,17 @@ Minimal config:
 
 Keep root IDs stable if you bookmark pages.
 
+## Two Surfaces: Project Homepage vs My Gateway
+
+One server presents two distinct surfaces:
+
+- **Project homepage** (`/`, `/about`, `/setup`, `/help`) — the generic public-safe surface: what the project is, setup docs, and unlisted `/share/<token>` links. These pages never link into the private console, because a public tunnel intentionally blocks those routes. This is what visitors see on a public domain such as `artifact-gateway.jacobcole.net`.
+- **My Gateway** (`/roots` and the private console: `/root/*`, `/recent`, `/search`, `/review`, `/artifacts`, `/shares`) — your personal gateway to your own files. Reach it via `http://127.0.0.1:<port>/roots` on the machine itself or via your tailnet URL from other devices. It is deliberately unreachable through the public domain; to browse your roots from a phone, use the tailnet URL, not the public one.
+
 ## App Surfaces
 
-- `/` shows configured roots and recent registered artifacts once config exists.
+- `/` is the project homepage: setup, docs, and pointers to your private gateway.
+- `/roots` is "My Gateway" — the private console entry point listing configured roots and recent registered artifacts.
 - `/about` explains the project for new users.
 - `/setup` shows config status and copy-paste setup commands.
 - `/recent` lists recently modified files under allowlisted roots.

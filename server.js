@@ -700,13 +700,22 @@ function tailscaleNote() {
   return `tailscale serve --bg --https=${config.port} http://127.0.0.1:${config.port}`;
 }
 
-function shell(req, title, body, active = "") {
+function shell(req, title, body, active = "", opts = {}) {
+  // Two shells for one server: `public` is the project homepage surface that is
+  // safe to serve through the public tunnel (setup/docs/share links only, never
+  // links into the private console, whose routes the public ingress blocks).
+  // The default private shell is "My Gateway" — the personal console reached
+  // via localhost or the tailnet URL.
+  const isPublic = opts.variant === "public";
   const local = `http://${req.headers.host || `127.0.0.1:${config.port}`}`;
   const setupLink = `<a class="${active === "/setup" ? "on" : ""}" href="/setup">Setup</a>`;
-  const appLinks = config.setupRequired ? "" : `<a class="${active === "/roots" ? "on" : ""}" href="/roots">Roots</a><a class="${active === "/recent" ? "on" : ""}" href="/recent">Recent</a><a class="${active === "/search" ? "on" : ""}" href="/search">Search</a><a class="${active === "/review" ? "on" : ""}" href="/review">Review</a><a class="${active === "/artifacts" ? "on" : ""}" href="/artifacts">Artifacts</a><a class="${active === "/shares" ? "on" : ""}" href="/shares">Shares</a>`;
+  const appLinks = isPublic || config.setupRequired ? "" : `<a class="${active === "/roots" ? "on" : ""}" href="/roots">My Gateway</a><a class="${active === "/recent" ? "on" : ""}" href="/recent">Recent</a><a class="${active === "/search" ? "on" : ""}" href="/search">Search</a><a class="${active === "/review" ? "on" : ""}" href="/review">Review</a><a class="${active === "/artifacts" ? "on" : ""}" href="/artifacts">Artifacts</a><a class="${active === "/shares" ? "on" : ""}" href="/shares">Shares</a>`;
+  const status = isPublic
+    ? `<div class="status"><span>Project homepage — setup, docs, and unlisted share links</span><span>Your private gateway: <code>http://127.0.0.1:${esc(config.port)}/roots</code> (localhost or tailnet, not this public domain)</span></div>`
+    : `<div class="status"><span>${config.setupRequired ? "Setup-only mode" : "Private local mode"}</span><span>Local: <code>${esc(local)}</code></span><span>Tailnet: <code>${esc(tailscaleNote())}</code></span></div>`;
   return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(title)} · Artifact Gateway</title><link rel="stylesheet" href="/public/styles.css"></head><body>
   <header><a class="brand" href="/">Artifact Gateway <small>v${esc(config.version)}</small></a><nav>${appLinks}${setupLink}<a class="${active === "/about" ? "on" : ""}" href="/about">About</a><a href="/help">Help</a></nav></header>
-  <main><div class="status"><span>${config.setupRequired ? "Setup-only mode" : "Private local mode"}</span><span>Local: <code>${esc(local)}</code></span><span>Tailnet: <code>${esc(tailscaleNote())}</code></span></div>${body}</main></body></html>`;
+  <main>${status}${body}</main></body></html>`;
 }
 
 function publicShell(title, body, scope = "One file exposed by token") {
@@ -722,6 +731,7 @@ function homepageBody() {
       <h1>Inspect agent output without moving the archive.</h1>
       <p>Artifact Gateway runs on your machine, opens only the folders you allow, and gives you a calm console for Markdown, reports, logs, PDFs, images, code, review queues, and tokenized public shares.</p>
       <div class="actions"><a class="primary" href="/setup">Setup path</a><a href="/about">Safety model</a></div>
+      <p class="muted">This is the project homepage: setup, docs, and unlisted share links. Your own files live in <b>My Gateway</b>, the private console at <code>/roots</code> — open it via <code>http://127.0.0.1:${esc(config.port)}/roots</code> or your tailnet URL. The private console is intentionally unreachable through the public domain.</p>
     </div>
     <aside class="terminal-card"><p class="eyebrow">Field Notes</p><b>Three deliberate zones</b><p class="scope">Local roots stay private. Tailnet browsing is opt-in. Public shares reveal one selected file by unguessable token.</p><code>npm install</code><code>npm run gateway -- init --root ~/llmwiki --label "LLM Wiki"</code><code>npm start</code></aside>
   </section>
@@ -760,10 +770,10 @@ function setupBody() {
 }
 
 function setupOnly(req, res, url) {
-  if (req.method === "GET" && url.pathname === "/") return send(res, 200, shell(req, "Artifact Gateway", homepageBody()));
-  if (req.method === "GET" && url.pathname === "/setup") return send(res, 200, shell(req, "Setup", setupBody(), "/setup"));
-  if (req.method === "GET" && url.pathname === "/about") return send(res, 200, shell(req, "About", homepageBody(), "/about"));
-  if (req.method === "GET" && url.pathname === "/help") return send(res, 200, shell(req, "Help", `<section class="panel"><h1>Help</h1><p>Setup mode is active because no config file exists.</p><p>Create one with <code>npm run gateway -- init --root ~/llmwiki --label "LLM Wiki"</code>, then restart with <code>npm start</code>.</p></section>`));
+  if (req.method === "GET" && url.pathname === "/") return send(res, 200, shell(req, "Artifact Gateway", homepageBody(), "", { variant: "public" }));
+  if (req.method === "GET" && url.pathname === "/setup") return send(res, 200, shell(req, "Setup", setupBody(), "/setup", { variant: "public" }));
+  if (req.method === "GET" && url.pathname === "/about") return send(res, 200, shell(req, "About", homepageBody(), "/about", { variant: "public" }));
+  if (req.method === "GET" && url.pathname === "/help") return send(res, 200, shell(req, "Help", `<section class="panel"><h1>Help</h1><p>Setup mode is active because no config file exists.</p><p>Create one with <code>npm run gateway -- init --root ~/llmwiki --label "LLM Wiki"</code>, then restart with <code>npm start</code>.</p></section>`, "", { variant: "public" }));
   if (url.pathname.startsWith("/api/")) return send(res, 503, JSON.stringify({ ok: false, setupRequired: true, configPath: config.configPath }), "application/json; charset=utf-8");
   return send(res, 404, "Setup required", "text/plain");
 }
@@ -997,18 +1007,18 @@ async function handler(req, res) {
       return res.end();
     }
     if (req.method === "GET" && url.pathname === "/") {
-      return send(res, 200, shell(req, "Artifact Gateway", homepageBody()));
+      return send(res, 200, shell(req, "Artifact Gateway", homepageBody(), "", { variant: "public" }));
     }
     if (req.method === "GET" && url.pathname === "/roots") {
       const roots = config.roots.map((r) => `<a class="card ${r.exists ? "" : "disabled"}" href="${r.exists ? `/root/${encodeURIComponent(r.id)}` : "#"}"><b>${esc(r.label || r.id)}</b><code>${esc(r.path)}</code><span>${r.exists ? "available" : "missing"} · ${esc(r.description || "")}</span></a>`).join("");
       const recent = registry().slice(0, 8).map(artifactRow).join("") || `<p class="empty">No registered artifacts yet.</p>`;
-      return send(res, 200, shell(req, "Roots", `<section class="hero"><div class="hero-copy"><p class="eyebrow">Private Console</p><h1>Browse the shelves you explicitly opened.</h1><p>Roots are resolved through the allowlist before any file is read. Use this private surface for browsing, search, review, registration, and share management.</p></div><aside class="terminal-card"><b>Quick register</b><p class="scope">Register a generated file under an allowlisted root, then reopen it from the artifact list.</p><code>npm run gateway -- register &lt;path&gt; --title "..."</code></aside></section><section class="grid"><div><h2>Roots</h2>${roots}</div><div><h2>Recent Artifacts</h2>${recent}</div></section>`, "/roots"));
+      return send(res, 200, shell(req, "Roots", `<section class="hero"><div class="hero-copy"><p class="eyebrow">My Gateway · Private Console</p><h1>Browse the shelves you explicitly opened.</h1><p class="muted">This is your personal gateway — reachable only via localhost or your tailnet URL, never through the public domain.</p><p>Roots are resolved through the allowlist before any file is read. Use this private surface for browsing, search, review, registration, and share management.</p></div><aside class="terminal-card"><b>Quick register</b><p class="scope">Register a generated file under an allowlisted root, then reopen it from the artifact list.</p><code>npm run gateway -- register &lt;path&gt; --title "..."</code></aside></section><section class="grid"><div><h2>Roots</h2>${roots}</div><div><h2>Recent Artifacts</h2>${recent}</div></section>`, "/roots"));
     }
     if (req.method === "GET" && url.pathname === "/about") {
-      return send(res, 200, shell(req, "About", homepageBody(), "/about"));
+      return send(res, 200, shell(req, "About", homepageBody(), "/about", { variant: "public" }));
     }
     if (req.method === "GET" && url.pathname === "/setup") {
-      return send(res, 200, shell(req, "Setup", setupBody(), "/setup"));
+      return send(res, 200, shell(req, "Setup", setupBody(), "/setup", { variant: "public" }));
     }
     if (req.method === "GET" && url.pathname === "/recent") {
       const rootId = url.searchParams.get("root") || "";
@@ -1046,7 +1056,7 @@ async function handler(req, res) {
       return send(res, 200, shell(req, "Public Shares", `<section class="panel"><p class="eyebrow">Tokenized Public Artifacts</p><h1>Unlisted Public Shares</h1><p class="muted">Shares expose only one file by unguessable token. Manage this page only through the private gateway, not the public tunnel.</p>${form}${rows}</section>`, "/shares"));
     }
     if (req.method === "GET" && url.pathname === "/help") {
-      return send(res, 200, shell(req, "Help", `<section class="panel"><h1>Help</h1><p>Start: <code>npm start</code></p><p>Tailscale: <code>${esc(tailscaleNote())}</code></p><p>Only paths under <code>gateway.config.json</code> roots are served.</p></section>`));
+      return send(res, 200, shell(req, "Help", `<section class="panel"><h1>Help</h1><p>Start: <code>npm start</code></p><p>Tailscale: <code>${esc(tailscaleNote())}</code></p><p>Only paths under <code>gateway.config.json</code> roots are served.</p><p>Public domain = project homepage, setup docs, and <code>/share/&lt;token&gt;</code> pages. Your personal console ("My Gateway") is at <code>/roots</code> via localhost or your tailnet URL only.</p></section>`, "", { variant: "public" }));
     }
     if (req.method === "GET" && ["root", "raw", "isolated", "download"].includes(parts[0])) {
       const rootId = parts[1];
