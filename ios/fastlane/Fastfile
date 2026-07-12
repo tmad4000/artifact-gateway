@@ -45,7 +45,7 @@ platform :ios do
       # skip_devcenter — otherwise Apple returns a bare 'Server error got 500'.
       existing = Spaceship::ConnectAPI::BundleId.all.find { |b| b.identifier == APP_ID }
       unless existing
-        Spaceship::ConnectAPI::BundleId.create(name: "Artifact Gateway iOS", identifier: APP_ID)
+        Spaceship::ConnectAPI::BundleId.create(name: "Artifact Gateway iOS", identifier: APP_ID, platform: :IOS)
         UI.success("Registered bundle id #{APP_ID}")
       end
       begin
